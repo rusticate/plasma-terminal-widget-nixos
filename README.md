@@ -43,6 +43,57 @@ sudo pacman -S --needed base-devel cmake qt6-base qt6-declarative qt6-5compat \
     kcoreaddons kpty
 ```
 
+**NixOS**
+
+`install.sh` cannot work on NixOS: Qt's QML import path
+(`qmake6 -query QT_INSTALL_QML`) is inside the read-only `/nix/store`, so
+there is nowhere writable to install the engine. This repository carries a
+flake instead: `nix/package.nix` builds both halves into one package — the
+engine under `lib/qt-6/qml/…` and the applet under
+`share/plasma/plasmoids/…`, both already on plasmashell's search paths
+(`QML2_IMPORT_PATH` and `XDG_DATA_DIRS`). Add it as a flake input, following
+your own nixpkgs so the engine is built against the same Qt as plasmashell:
+
+```nix
+# /etc/nixos/flake.nix
+inputs.plasma-terminal-widget = {
+  url = "path:/home/you/plasma-terminal-widget"; # this checkout
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+```nix
+# in the modules list of your nixosConfiguration
+inputs.plasma-terminal-widget.nixosModules.default
+```
+
+```nix
+# /etc/nixos/configuration.nix
+services.plasma-terminal-widget.enable = true;
+```
+
+Then rebuild and restart plasmashell as usual, and add the widget from
+*Add Widgets… → Terminal*:
+
+```bash
+sudo nixos-rebuild switch --flake /etc/nixos#nixos
+systemctl --user restart plasma-plasmashell.service
+```
+
+If a per-user copy of the applet is already in
+`~/.local/share/plasma/plasmoids/` (from *Get New Widgets* or
+`kpackagetool6`), remove it first — it shadows the system one, and updates
+would not take effect:
+
+```bash
+kpackagetool6 --type Plasma/Applet --remove io.github.cir0cuit.plasmaterminal
+```
+
+To update, `git pull` here, then in `/etc/nixos` run
+`nix flake update plasma-terminal-widget` and rebuild; `update.sh` does not
+apply on NixOS. Without the NixOS module, `nix build .#default` in this
+folder builds the same package for any other use.
+
 `install.sh` also calls `kpackagetool6`, which comes with Plasma 6 itself, so
 it is already there on any machine that can run the widget. If it is missing,
 it lives in `kpackagetool6` on Debian and Ubuntu and in `kpackage` on Arch.
@@ -186,6 +237,8 @@ test/                    a standalone host for the terminal item, plus helpers
   update-routes.sh             tests each update path from the previous release
 scripts/common.sh        what install.sh, update.sh and uninstall.sh share
 install.sh / update.sh / uninstall.sh
+nix/                     NixOS package (package.nix) and module (nixos-module.nix);
+                         flake.nix at the top level exposes both
 ```
 
 The QML module has to live on Qt's own import path because that is where
