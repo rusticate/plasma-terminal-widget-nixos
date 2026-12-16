@@ -45,6 +45,10 @@ sudo pacman -S --needed base-devel cmake qt6-base qt6-declarative qt6-5compat \
 
 **NixOS**
 
+For the complete NixOS setup (widget package, desktop widgets, Konsole,
+fastfetch, Neovim and OpenCode themes), see [SETUP.md](SETUP.md). The short
+version follows.
+
 `install.sh` cannot work on NixOS: Qt's QML import path
 (`qmake6 -query QT_INSTALL_QML`) is inside the read-only `/nix/store`, so
 there is nowhere writable to install the engine. This repository carries a
