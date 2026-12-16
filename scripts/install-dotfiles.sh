@@ -86,13 +86,42 @@ else:
     if not cp.has_section("Appearance"):
         cp.add_section("Appearance")
     cp.set("Appearance", "ColorScheme", "BreezeTransparent")
+    # Enum::ScrollBarHidden - Konsole's scrollbar enum is Left=0, Right=1, Hidden=2.
+    cp.set("Appearance", "ScrollBarPosition", "2")
     with open(profile, "w") as f:
         cp.write(f)
-    print("konsole: set ColorScheme=BreezeTransparent in", profile)
+    print("konsole: set ColorScheme=BreezeTransparent and hid the scrollbar in", profile)
 PY
 else
     echo "python3 not found: set ColorScheme=BreezeTransparent under [Appearance]" >&2
     echo "in your Konsole profile manually (see SETUP.md)." >&2
+fi
+
+# --- Konsole: hide menubar, toolbars and tab bar -------------------------
+# Konsole has no persistent setting for these; its own CLI flags do the job
+# for anything launched through its desktop entry. Override the entry with
+# a copy whose Exec lines add them (Ctrl+Shift+M / the View menu still work).
+desktop=""
+for d in /run/current-system/sw/share/applications /usr/share/applications; do
+    if [ -f "$d/org.kde.konsole.desktop" ]; then
+        desktop="$d/org.kde.konsole.desktop"
+        break
+    fi
+done
+if [ -n "$desktop" ]; then
+    mkdir -p "$HOME/.local/share/applications"
+    python3 - "$desktop" <<'PY'
+import os, re, sys
+src = open(sys.argv[1]).read()
+src = re.sub(r'^Exec=konsole(?!\s+--hide-menubar)',
+             'Exec=konsole --hide-menubar --hide-toolbars --hide-tabbar',
+             src, flags=re.M)
+dest = os.path.expanduser('~/.local/share/applications/org.kde.konsole.desktop')
+open(dest, 'w').write(src)
+print('konsole: hid menubar/toolbars/tabbar via', dest)
+PY
+else
+    echo "konsole: desktop entry not found; skipping UI-chrome override" >&2
 fi
 
 echo
