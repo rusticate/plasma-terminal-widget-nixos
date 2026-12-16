@@ -97,10 +97,11 @@ else
     echo "in your Konsole profile manually (see SETUP.md)." >&2
 fi
 
-# --- Konsole: hide menubar, toolbars and tab bar -------------------------
+# --- Konsole: hide menubar and toolbars ----------------------------------
 # Konsole has no persistent setting for these; its own CLI flags do the job
 # for anything launched through its desktop entry. Override the entry with
 # a copy whose Exec lines add them (Ctrl+Shift+M / the View menu still work).
+# The tab bar is deliberately kept: tabs stay usable and visible.
 desktop=""
 for d in /run/current-system/sw/share/applications /usr/share/applications; do
     if [ -f "$d/org.kde.konsole.desktop" ]; then
@@ -114,7 +115,7 @@ if [ -n "$desktop" ]; then
 import os, re, sys
 src = open(sys.argv[1]).read()
 src = re.sub(r'^Exec=konsole(?!\s+--hide-menubar)',
-             'Exec=konsole --hide-menubar --hide-toolbars --hide-tabbar',
+             'Exec=konsole --hide-menubar --hide-toolbars',
              src, flags=re.M)
 dest = os.path.expanduser('~/.local/share/applications/org.kde.konsole.desktop')
 open(dest, 'w').write(src)

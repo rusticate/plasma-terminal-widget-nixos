@@ -103,12 +103,13 @@ Notes:
 - Konsole transparency applies to *new* sessions. Sessions started before
   the scheme change keep their cached opaque scheme — open a new tab or
   restart Konsole. The same applies inside Plasma widgets (see below).
-- The script also strips Konsole's UI chrome: it hides the menubar,
-  toolbars and tab bar (by adding Konsole's own
-  `--hide-menubar --hide-toolbars --hide-tabbar` flags to an override of
-  its desktop entry in `~/.local/share/applications/`; `Ctrl+Shift+M` or
-  the View menu can bring them back for a window) and hides the scrollbar
-  (`ScrollBarPosition=2` in the profile). The window title bar and border
+- The script also strips Konsole's UI chrome: it hides the menubar and
+  toolbars (by adding Konsole's own `--hide-menubar --hide-toolbars` flags
+  to an override of its desktop entry in `~/.local/share/applications/`;
+  `Ctrl+Shift+M` or the View menu can bring them back for a window) and
+  hides the scrollbar (`ScrollBarPosition=2` in the profile). The tab bar
+  is kept on purpose; add `--hide-tabbar` to the override if you prefer
+  shortcut-only tabs. The window title bar and border
   are drawn by KWin, not Konsole: remove them with a KWin window rule if
   you want ("No titlebar and frame" → Force Yes) or Alt+F3 → More Actions
   → Configure Special Application Settings.
