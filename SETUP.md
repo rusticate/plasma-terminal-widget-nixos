@@ -130,13 +130,16 @@ primary desktop:
 | Size/position (1920×1080) | 1152×512 at (80, 80) | 1152×400 at (80, 612) |
 | Shell | `/run/current-system/sw/bin/bash` (NixOS has no `/bin/bash`) | same |
 | Working directory | `/etc/nixos` | home |
-| Startup command | `VISUAL=nvim EDITOR=nvim sudoedit /etc/nixos/configuration.nix` | `fastfetch` |
+| Startup command | `VISUAL=nvim EDITOR=nvim sudoedit /etc/nixos/configuration.nix` | `while true; do clear; fastfetch; sleep 10; done` |
 | Appearance | translucent frame, JetBrainsMono Nerd Font Mono, terminal opacity 0.7 | same, opacity 0.75, 9pt |
 
 On load, the editor widget opens `configuration.nix` in Neovim (pink
 transparent theme; `:w` writes back through sudoedit, `:qa` returns to a
 bash prompt in `/etc/nixos` ready for a rebuild). The fastfetch widget
-shows the logo/info and leaves a prompt underneath.
+refreshes itself every 10 seconds (`--refresh SECONDS`, `0` runs it once),
+so clock, uptime and memory stay live; `Ctrl+C` stops the loop and leaves a
+prompt. Re-running the script never overwrites opacities you tuned in the
+widget's settings dialog.
 
 Manual equivalent: add two Terminal widgets from *Add Widgets…*, then
 right-click each → *Configure Terminal…* and set the fields above. Note

@@ -92,7 +92,7 @@ def bash_path():
     return "bash"
 
 
-def configure(sections, screen_w, screen_h):
+def configure(sections, screen_w, screen_h, refresh=10):
     cont = find_desktop_containment(sections)  # e.g. Containments][717
     cid = cont.split("][")[1].rstrip("]")
 
@@ -135,25 +135,39 @@ def configure(sections, screen_w, screen_h):
         for k, v in kv.items():
             set_key(sec, k, v)
 
+    def cfg_default(aid, group, key, value):
+        """Set a key only when it is not set yet, so opacities tuned in the
+        widget's settings dialog survive re-running this script."""
+        sec = get_section(
+            sections, f"Containments][{cid}][Applets][{aid}][Configuration][{group}",
+            create=True,
+        )
+        existing = dict(sec[1]).get(key, "")
+        if existing == "":
+            set_key(sec, key, value)
+
     # 1. Editor widget
     cfg(editor_id, "Appearance",
         backgroundMode="1",
-        fontFamily="JetBrainsMono Nerd Font Mono",
-        terminalOpacity="0.7")
+        fontFamily="JetBrainsMono Nerd Font Mono")
+    cfg_default(editor_id, "Appearance", "terminalOpacity", "0.7")
     cfg(editor_id, "Shell",
         shellProgram=shell,
         startupCommand="VISUAL=nvim EDITOR=nvim sudoedit /etc/nixos/configuration.nix",
         workingDirectory="/etc/nixos")
 
-    # 2. Fastfetch widget
+    # 2. Fastfetch widget. With --refresh it re-runs fastfetch on a timer so
+    # clock, uptime and memory stay live; 0 runs it once.
     cfg(ff_id, "Appearance",
         backgroundMode="1",
         fontFamily="JetBrainsMono Nerd Font Mono",
-        fontSize="9",
-        terminalOpacity="0.75")
+        fontSize="9")
+    cfg_default(ff_id, "Appearance", "terminalOpacity", "0.75")
+    ff_command = ("fastfetch" if refresh <= 0
+                  else f"while true; do clear; fastfetch; sleep {refresh}; done")
     cfg(ff_id, "Shell",
         shellProgram=shell,
-        startupCommand="fastfetch")
+        startupCommand=ff_command)
 
     # Geometries: keep the editor where it is if it already existed;
     # place the fastfetch widget in a wide strip under it.
@@ -192,6 +206,9 @@ def main():
         "~/.config/plasma-org.kde.plasma.desktop-appletsrc"))
     ap.add_argument("--screen", default="1920x1080",
                     help="desktop size WIDTHxHEIGHT for geometry clamping")
+    ap.add_argument("--refresh", type=int, default=10, metavar="SECONDS",
+                    help="re-run fastfetch every SECONDS in the fastfetch widget "
+                         "(0 = run it once)")
     ap.add_argument("--dry-run", action="store_true", help="print diff, change nothing")
     ap.add_argument("--no-restart", action="store_true",
                     help="edit in place without restarting plasmashell")
@@ -202,7 +219,7 @@ def main():
     with open(args.appletsrc) as f:
         original = f.read()
     sections = parse_sections(original)
-    editor_id, ff_id = configure(sections, screen_w, screen_h)
+    editor_id, ff_id = configure(sections, screen_w, screen_h, args.refresh)
     result = render(sections)
 
     if args.dry_run:
