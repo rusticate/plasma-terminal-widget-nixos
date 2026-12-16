@@ -81,7 +81,8 @@ user's own OS. Read this before editing; end-user setup lives in
   after a scheme change; open a new tab or restart Konsole.
 - **fastfetch JSON:** the command module's script field is `text`; `{icon}`
   in a module `key` inserts the default Nerd Font icon; `logo.txt` is the
-  optional custom pink logo (the default config uses the stock logo).
+  pink ANSI logo the default config uses (swap the `logo` block to use the
+  stock distro logo instead).
 - **Nerd Font glyphs** (fastfetch icons, widget labels) need a Nerd Font in
   the terminal, e.g. `fonts.packages = [ pkgs.nerd-fonts.jetbrains-mono ];`.
 - **KDE locale warnings** in bash: add the KDE Formats locale to
