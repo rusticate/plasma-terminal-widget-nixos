@@ -44,31 +44,10 @@
       "keyColor": "#ec5c7b"
     },
     {
-      "type": "swap",
-      "key": "\u2502 \uf0ec Swap     ",
-      "keyColor": "#ec5c7b"
-    },
-    {
       "type": "disk",
       "key": "\u2502 \uf0a0 Disk     ",
       "keyColor": "#ec5c7b",
       "folders": "/"
-    },
-    {
-      "type": "localip",
-      "key": "\u2502 \uf1eb LocalIP  ",
-      "keyColor": "#ec5c7b",
-      "format": "{ipv4} ({ifname})"
-    },
-    {
-      "type": "battery",
-      "key": "\u2502 \uf240 Battery  ",
-      "keyColor": "#ec5c7b"
-    },
-    {
-      "type": "poweradapter",
-      "key": "\u2502 \uf011 Adapter  ",
-      "keyColor": "#ec5c7b"
     },
     {
       "type": "custom",
@@ -100,11 +79,6 @@
       "keyColor": "#ec5c7b"
     },
     {
-      "type": "locale",
-      "key": "\u2502 \uf1ab Locale   ",
-      "keyColor": "#ec5c7b"
-    },
-    {
       "type": "custom",
       "format": "\u001b[38;2;236;92;123m\u2514\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[0m"
     },
@@ -114,33 +88,8 @@
       "format": "\u001b[38;2;236;92;123m\u250c\u2500 Display \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u001b[0m"
     },
     {
-      "type": "display",
-      "key": "\u2502 \uf108 Display  ",
-      "keyColor": "#ec5c7b"
-    },
-    {
-      "type": "de",
-      "key": "\u2502 \uf1fc DE       ",
-      "keyColor": "#ec5c7b"
-    },
-    {
       "type": "wm",
       "key": "\u2502 \uf2d0 WM       ",
-      "keyColor": "#ec5c7b"
-    },
-    {
-      "type": "theme",
-      "key": "\u2502 \uf042 Theme    ",
-      "keyColor": "#ec5c7b"
-    },
-    {
-      "type": "icons",
-      "key": "\u2502 \uf03e Icons    ",
-      "keyColor": "#ec5c7b"
-    },
-    {
-      "type": "font",
-      "key": "\u2502 \uf031 Font     ",
       "keyColor": "#ec5c7b"
     },
     {
