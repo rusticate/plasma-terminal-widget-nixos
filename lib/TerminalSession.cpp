@@ -24,8 +24,8 @@
 #include <QTextCodec>
 
 // Konsole
-#include "HistorySearch.h"
 #include "KeyboardTranslator.h"
+#include "TerminalCharacterDecoder.h"
 
 TerminalSession::TerminalSession(QObject *parent)
     : QObject(parent)
@@ -39,7 +39,9 @@ TerminalSession::TerminalSession(QObject *parent)
 TerminalSession::~TerminalSession()
 {
     if (m_session) {
-        m_session->close();
+        // (patched) no close(): the shell gets its hang-up when ~Session()
+        // closes the teletype, and a second one would end bash in the middle
+        // of an EXIT trap.
         m_session->disconnect();
     }
 }
@@ -219,7 +221,8 @@ void TerminalSession::setHistorySize(int lines)
 
 int TerminalSession::historySize() const
 {
-    if (m_session->historyType().isUnlimited()) {
+    // (patched) isUnlimited() is also true for a scrollback of 0 lines
+    if (dynamic_cast<const HistoryTypeFile *>(&m_session->historyType())) {
         return -1;
     } else {
         return m_session->historyType().maximumLineCount();
@@ -260,14 +263,6 @@ void TerminalSession::sendKey(int, int, int) const
 void TerminalSession::clearScreen()
 {
     m_session->emulation()->clearEntireScreen();
-}
-
-void TerminalSession::search(const QString &regexp, int startLine, int startColumn, bool forwards)
-{
-    HistorySearch *history = new HistorySearch(QPointer<Emulation>(m_session->emulation()), QRegExp(regexp), forwards, startColumn, startLine, this);
-    connect(history, &HistorySearch::matchFound, this, &TerminalSession::matchFound);
-    connect(history, &HistorySearch::noMatchFound, this, &TerminalSession::noMatchFound);
-    history->search();
 }
 
 void TerminalSession::setFlowControlEnabled(bool enabled)

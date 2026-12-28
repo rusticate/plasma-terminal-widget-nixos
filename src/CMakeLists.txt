@@ -4,6 +4,13 @@
 # path of plasmashell itself, which is why this half is installed system-wide
 # while the applet package is installed per-user with kpackagetool6.
 
+# Qt 6.10 and older write the project folder's path into resource files as it
+# is, where & or < is a syntax error; newer ones have a function to escape it.
+if(CMAKE_SOURCE_DIR MATCHES "[&<]" AND NOT COMMAND _qt_internal_escape_xml_characters)
+    message(FATAL_ERROR "Qt ${Qt6_VERSION} cannot build in a folder with & or < in its path. "
+        "Rename or move it: ${CMAKE_SOURCE_DIR}")
+endif()
+
 set(PT_QML_OUTPUT_DIR ${CMAKE_BINARY_DIR}/qml/${PT_QML_URI_PATH})
 
 qt_add_qml_module(plasmaterminalcoreplugin
@@ -53,6 +60,13 @@ target_link_libraries(plasmaterminalcoreplugin
         Qt6::Qml
         Qt6::Quick
 )
+
+# Look up every function when the module is loaded, not when it is first
+# called. If a library the module links loses a function without changing its
+# SONAME, the import then fails as a normal QML error, which main.qml turns
+# into a message; with lazy binding the first call ends the whole plasmashell
+# process.
+target_link_options(plasmaterminalcoreplugin PRIVATE "LINKER:-z,now")
 
 # Everything from io/ down, with fixed modes. Under a umask stricter than 022
 # the build's files and the directories the install creates would otherwise be

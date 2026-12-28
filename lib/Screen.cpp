@@ -21,6 +21,7 @@
 #include "Screen.h"
 
 // Standard
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,8 @@ Screen::Screen(int l, int c)
     , history(std::make_unique<HistoryScrollNone>())
     , cuX(0)
     , cuY(0)
+    , _shown(true)
+    , _hiddenCursorLine(0)
     , currentRendition(0)
     , _topMargin(0)
     , _bottomMargin(0)
@@ -204,6 +207,13 @@ void Screen::deleteChars(int n)
     if (n == 0)
         n = 1;
 
+    // (patched) the cells freed at the right edge of the screen take the current
+    // background, so the line has to reach that edge first, and not beyond it
+    const bool fillsWithColor = currentBackground != defaultChar.backgroundColor;
+    splitWideCharacter(columns, cuY);
+    if (fillsWithColor || screenLines[cuY].size() > columns)
+        screenLines[cuY].resize(columns);
+
     // if cursor is beyond the end of the line there is nothing to do
     if (cuX >= screenLines[cuY].size())
         return;
@@ -211,10 +221,17 @@ void Screen::deleteChars(int n)
     if (cuX + n > screenLines[cuY].size())
         n = screenLines[cuY].size() - cuX;
 
+    // (patched) no halves of characters
+    splitWideCharacter(cuX, cuY);
+    splitWideCharacter(cuX + n, cuY);
+
     Q_ASSERT(n >= 0);
     Q_ASSERT(cuX + n <= screenLines[cuY].size());
 
     screenLines[cuY].remove(cuX, n);
+
+    if (fillsWithColor)
+        screenLines[cuY].insert(screenLines[cuY].size(), n, Character(' ', currentForeground, currentBackground, DEFAULT_RENDITION));
 }
 
 void Screen::insertChars(int n)
@@ -224,9 +241,13 @@ void Screen::insertChars(int n)
 
     if (screenLines[cuY].size() < cuX)
         screenLines[cuY].resize(cuX);
+    splitWideCharacter(cuX, cuY);
 
-    screenLines[cuY].insert(cuX, n, ' ');
+    // (patched) the new cells take the current background; no more than fit
+    n = qMin(n, columns - cuX);
+    screenLines[cuY].insert(cuX, n, Character(' ', currentForeground, currentBackground, DEFAULT_RENDITION));
 
+    splitWideCharacter(columns, cuY);
     if (screenLines[cuY].size() > columns)
         screenLines[cuY].resize(columns);
 }
@@ -246,6 +267,9 @@ void Screen::repeatChars(int count)
      * character (those other than escape sequences). So, lastDrawnChar can be
      * safely used.
      */
+    // (patched) at most one row, or a few bytes of output write millions of
+    // characters and block the thread
+    count = qMin(count, columns);
     for (int i = 0; i < count; i++) {
         displayCharacter(lastDrawnChar);
     }
@@ -255,6 +279,8 @@ void Screen::deleteLines(int n)
 {
     if (n == 0)
         n = 1; // Default
+    if (cuY < _topMargin) // (patched) does nothing outside the scroll region
+        return;
     scrollUp(cuY, n);
 }
 
@@ -262,6 +288,8 @@ void Screen::insertLines(int n)
 {
     if (n == 0)
         n = 1; // Default
+    if (cuY < _topMargin) // (patched) does nothing outside the scroll region
+        return;
     scrollDown(cuY, n);
 }
 
@@ -321,19 +349,46 @@ void Screen::restoreCursor()
     updateEffectiveRendition();
 }
 
+// (patched) see setShown() in the header
+void Screen::setShown(bool shown)
+{
+    if (_shown && !shown)
+        _hiddenCursorLine = cuY;
+    _shown = shown;
+}
+
+// (patched) moves the first screen line into the history. scrollUp() cannot do
+// that while the image is resized: it moves as many lines as the old screen
+// had, and the list of lines may be shorter or longer than that by then.
+void Screen::moveFirstLineToHistory()
+{
+    addHistLine();
+    screenLines.removeFirst();
+    lineProperties.remove(0);
+}
+
 void Screen::resizeImage(int new_lines, int new_columns)
 {
     if ((new_lines == lines) && (new_columns == columns))
         return;
 
+    clearSelection();
+
+    // (patched) the spare row below the screen is no content, and what is left
+    // in it must not come into view
+    screenLines.resize(lines);
+    lineProperties.resize(lines);
+
+    // (patched) the text ends at the cursor, but while the other screen is
+    // shown this one's cursor may be anywhere, so use where it was left
+    int cursorLine = _shown ? cuY : _hiddenCursorLine;
     auto *reflowHistory = dynamic_cast<HistoryScrollBuffer *>(history.get());
-    int cursorLine = cuY;
     const int oldCursorLine = (cursorLine == lines - 1 || cursorLine >= new_lines) ? new_lines - 1 : cursorLine;
 
     if (reflowHistory && new_columns != columns && history->getLines()) {
-        while (history->getLines() && history->isWrappedLine(history->getLines() - 1)) {
-            addHistLine();
-            scrollUp(0, 1);
+        // (patched) all lines on the screen may be part of one wrapped line
+        while (!screenLines.isEmpty() && history->getLines() && history->isWrappedLine(history->getLines() - 1)) {
+            moveFirstLineToHistory();
             --cursorLine;
         }
         _droppedLines += reflowHistory->reflowLines(new_columns);
@@ -356,8 +411,10 @@ void Screen::resizeImage(int new_lines, int new_columns)
             }
 
             if (lineSize > new_columns && !(lineProperties.at(currentLine) & (LINE_DOUBLEWIDTH | LINE_DOUBLEHEIGHT))) {
-                auto overflow = screenLines.at(currentLine).mid(new_columns);
-                screenLines[currentLine].resize(new_columns);
+                // (patched) whole characters only
+                const int count = cellsInRow(screenLines.at(currentLine), 0, new_columns);
+                auto overflow = screenLines.at(currentLine).mid(count);
+                screenLines[currentLine].resize(count);
                 const LineProperty properties = lineProperties.at(currentLine);
                 lineProperties.insert(currentLine + 1, properties);
                 screenLines.insert(currentLine + 1, std::move(overflow));
@@ -369,8 +426,7 @@ void Screen::resizeImage(int new_lines, int new_columns)
     }
 
     while (cursorLine > new_lines - 1) {
-        addHistLine();
-        scrollUp(0, 1);
+        moveFirstLineToHistory();
         --cursorLine;
     }
 
@@ -388,38 +444,32 @@ void Screen::resizeImage(int new_lines, int new_columns)
         }
     }
 
-    if (reflowHistory) {
-        const int previousScreenLineCount = screenLines.size();
-        lineProperties.resize(new_lines + 1);
-        if (lineProperties.size() > previousScreenLineCount) {
-            std::fill(lineProperties.begin() + previousScreenLineCount, lineProperties.end(), LINE_DEFAULT);
-        }
-        screenLines.resize(new_lines + 1);
-    } else {
-        // create new screen lines and copy from old to new
-        auto newScreenLines = QVector<ImageLine>(new_lines + 1);
-        for (int i = 0; i < qMin(lines, new_lines + 1); i++)
-            newScreenLines[i] = screenLines[i];
-        for (int i = lines; (i > 0) && (i < new_lines + 1); i++)
-            newScreenLines[i].resize(new_columns);
-
-        lineProperties.resize(new_lines + 1);
-        for (int i = lines; (i > 0) && (i < new_lines + 1); i++)
-            lineProperties[i] = LINE_DEFAULT;
-
-        screenLines = std::move(newScreenLines);
-    }
+    // (patched) one way for every kind of history; the spare row starts empty
+    screenLines.resize(new_lines);
+    screenLines.resize(new_lines + 1);
+    const int oldPropertyCount = qMin<int>(lineProperties.size(), new_lines);
+    lineProperties.resize(new_lines + 1);
+    std::fill(lineProperties.begin() + oldPropertyCount, lineProperties.end(), LINE_DEFAULT);
 
     lines = new_lines;
     columns = new_columns;
     cuX = qMin(cuX, columns - 1);
-    cuY = reflowHistory ? qBound(0, cursorLine, lines - 1) : qMin(cuY, lines - 1);
+    cursorLine = qBound(0, cursorLine, lines - 1);
+    if (_shown) {
+        cuY = cursorLine;
+    } else {
+        // (patched) the cursor saved by ESC[?1049h moves along with the text
+        const int moved = cursorLine - _hiddenCursorLine;
+        _hiddenCursorLine = cursorLine;
+        cuY = qBound(0, cuY + moved, lines - 1);
+        savedState.cursorLine = qBound(0, savedState.cursorLine + moved, lines - 1);
+    }
 
     // FIXME: try to keep values, evtl.
     _topMargin = 0;
+    _selectionAnchor.reset(); // (patched)
     _bottomMargin = lines - 1;
     initTabStops();
-    clearSelection();
 }
 
 void Screen::setDefaultMargins()
@@ -702,16 +752,103 @@ void Screen::checkSelection(int from, int to)
         clearSelection();
 }
 
-void Screen::displayCharacter(QChar c)
+void Screen::displayCharacter(char32_t c)
+{
+    const int w = konsole_wcwidth(c);
+    // (patched) a character that belongs to the one before it
+    if (w == 0 || (c >= 0x1f3fb && c <= 0x1f3ff)) {
+        if (combineCharacter(c) || w == 0)
+            return;
+    }
+    // (patched) a double-width character does not fit into a single column
+    if (w < 0 || w > columns)
+        return;
+
+    Character cell(ushort(c), effectiveForeground, effectiveBackground, effectiveRendition);
+    // (patched) a character that does not fit into the cell
+    if (c > 0xffff) {
+        const ushort key = ExtendedCharTable::instance.createExtendedChar(QChar::fromUcs4(c));
+        cell.charSequence = key != 0 ? key : ushort(QChar::ReplacementCharacter);
+        cell.rendition |= key != 0 ? RE_EXTENDED_CHAR : 0;
+    }
+    writeCharacter(cell, w);
+    lastDrawnChar = c;
+}
+
+// (patched) Adds a character that takes no cell of its own to the one left of
+// the cursor: an accent, a joiner, a variation selector or, behind an emoji, a
+// skin tone. Returns false if there is nothing it can belong to.
+//
+// Programs have to agree on the cells a sequence takes, or their cursor is not
+// where they think it is. fish, tmux and Konsole show a skin tone in the cells
+// of its emoji, and count a character with the variation selector 16, which
+// asks for its colored form, as two cells. For emoji that are joined to one
+// there is no agreement; bash and fish count the cells of all.
+bool Screen::combineCharacter(char32_t c)
+{
+    int x = qMin(cuX, columns);
+    int y = cuY;
+    if (x == 0) {
+        if (y == 0 || !(lineProperties[y - 1] & LINE_WRAPPED))
+            return false;
+        y--;
+        x = qMin(columns, int(screenLines.at(y).size()));
+        if (x == 0)
+            return false;
+    }
+    if (screenLines.at(y).size() < x)
+        screenLines[y].resize(x);
+    x--;
+    if (x > 0 && screenLines.at(y).at(x).character.isNull())
+        x--;
+
+    Character cell = screenLines.at(y).at(x);
+    QString text;
+    appendCharacter(text, cell);
+    if (text.isEmpty())
+        return false;
+
+    const bool isEmojiVariant = c == 0xfe0f;
+    if (c >= 0x1f3fb && c <= 0x1f3ff) {
+        const char32_t last = text.toUcs4().constLast();
+        const bool isEmoji = (last >= 0x261d && last <= 0x270d) || (last >= 0x1f000 && last <= 0x1faff);
+        if (!isEmoji && last != 0xfe0f)
+            return false;
+    }
+
+    text += QChar::fromUcs4(c);
+    if (text.size() > ExtendedCharTable::MaxLength)
+        return true;
+    const ushort key = ExtendedCharTable::instance.createExtendedChar(text);
+    if (key == 0)
+        return true;
+    cell.charSequence = key;
+    cell.rendition |= RE_EXTENDED_CHAR;
+
+    checkSelection(loc(x, y), loc(x, y));
+    screenLines[y][x] = cell;
+
+    if (isEmojiVariant && y == cuY && x == cuX - 1 && columns > 1) {
+        // write it again, with two cells
+        if (getMode(MODE_Insert)) {
+            cuX = x;
+            deleteChars(1);
+        } else if (cuX == columns) {
+            screenLines[y].resize(x);
+        }
+        cuX = x;
+        writeCharacter(cell, 2);
+    }
+    return true;
+}
+
+// (patched) writes a character of one or two cells at the cursor
+void Screen::writeCharacter(const Character &cell, int w)
 {
     // Note that VT100 does wrapping BEFORE putting the character.
     // This has impact on the assumption of valid cursor positions.
     // We indicate the fact that a newline has to be triggered by
     // putting the cursor one right to the last column of the screen.
-
-    int w = konsole_wcwidth(c);
-    if (w <= 0)
-        return;
 
     if (cuX + w > columns) {
         if (getMode(MODE_Wrap)) {
@@ -733,47 +870,40 @@ void Screen::displayCharacter(QChar c)
     lastPos = loc(cuX, cuY);
 
     // check if selection is still valid.
-    checkSelection(lastPos, lastPos);
+    checkSelection(lastPos, lastPos + w - 1);
 
-    Character &currentChar = screenLines[cuY][cuX];
+    // (patched)
+    ImageLine &line = screenLines[cuY];
+    Character *cells = line.data() + cuX;
+    if (cells[0].character.isNull())
+        splitWideCharacter(cuX, cuY);
+    if (cuX + w < line.size() && cells[w].character.isNull())
+        splitWideCharacter(cuX + w, cuY);
 
-    currentChar.character = c;
-    currentChar.foregroundColor = effectiveForeground;
-    currentChar.backgroundColor = effectiveBackground;
-    currentChar.rendition = effectiveRendition;
-
-    lastDrawnChar = c;
-
-    int i = 0;
-    int newCursorX = cuX + w--;
-    while (w) {
-        i++;
-
-        if (screenLines[cuY].size() < cuX + i + 1)
-            screenLines[cuY].resize(cuX + i + 1);
-
-        Character &ch = screenLines[cuY][cuX + i];
-        ch.character = QChar(0);
-        ch.foregroundColor = effectiveForeground;
-        ch.backgroundColor = effectiveBackground;
-        ch.rendition = effectiveRendition;
-
-        w--;
+    cells[0] = cell;
+    if (w == 2) {
+        cells[1] = cell;
+        cells[1].character = QChar(0);
+        cells[1].rendition &= ~RE_EXTENDED_CHAR;
     }
-    cuX = newCursorX;
+    cuX += w;
 }
 
-void Screen::compose(const QString & /*compose*/)
+// (patched) Blanks a double-width character whose cells are on both sides of the
+// left edge of this column. What is about to change one of them must not leave
+// the other: a first half would be squeezed into one cell, and a second half
+// would become that of the character written before it.
+void Screen::splitWideCharacter(int column, int line)
 {
-    Q_ASSERT(0 /*Not implemented yet*/);
-
-    /*  if (lastPos == -1)
+    const ImageLine &cells = screenLines.at(line);
+    if (column <= 0 || column >= cells.size() || !cells.at(column).character.isNull())
         return;
 
-        QChar c(image[lastPos].character);
-        compose.prepend(c);
-    //compose.compose(); ### FIXME!
-    image[lastPos].character = compose[0].unicode();*/
+    checkSelection(loc(column - 1, line), loc(column, line));
+    ImageLine &changed = screenLines[line];
+    changed[column - 1].character = u' ';
+    changed[column - 1].rendition &= ~RE_EXTENDED_CHAR;
+    changed[column].character = u' ';
 }
 
 int Screen::scrolledLines() const
@@ -797,9 +927,13 @@ void Screen::scrollUp(int n)
 {
     if (n == 0)
         n = 1; // Default
-    if (_topMargin == 0)
-        addHistLine(); // history.history
-    scrollUp(_topMargin, n);
+    // (patched) every line goes into the history, not only the first one
+    n = qMin(n, _bottomMargin - _topMargin + 1);
+    for (int i = 0; i < n; i++) {
+        if (_topMargin == 0)
+            addHistLine(); // history.history
+        scrollUp(_topMargin, 1);
+    }
 }
 
 QRect Screen::lastScrolledRegion() const
@@ -822,6 +956,7 @@ void Screen::scrollUp(int from, int n)
     // FIXME: make sure `topMargin', `bottomMargin', `from', `n' is in bounds.
     moveImage(loc(0, from), loc(0, from + n), loc(columns, _bottomMargin));
     clearImage(loc(0, _bottomMargin - n + 1), loc(columns - 1, _bottomMargin), ' ');
+    moveSelectionAnchor(getHistLines() + from, getHistLines() + _bottomMargin, -n); // (patched)
 }
 
 void Screen::scrollDown(int n)
@@ -840,10 +975,27 @@ void Screen::scrollDown(int from, int n)
         return;
     if (from > _bottomMargin)
         return;
-    if (from + n > _bottomMargin)
-        n = _bottomMargin - from;
-    moveImage(loc(0, from + n), loc(0, from), loc(columns - 1, _bottomMargin - n));
+    // (patched) up to and including the line at the bottom margin
+    if (n >= _bottomMargin + 1 - from)
+        n = _bottomMargin + 1 - from;
+    else
+        moveImage(loc(0, from + n), loc(0, from), loc(columns - 1, _bottomMargin - n));
     clearImage(loc(0, from), loc(columns - 1, from + n - 1), ' ');
+    moveSelectionAnchor(getHistLines() + from, getHistLines() + _bottomMargin, n); // (patched)
+}
+
+// (patched) see setSelectionAnchor()
+void Screen::moveSelectionAnchor(int firstLine, int lastLine, int n)
+{
+    if (!_selectionAnchor)
+        return;
+    for (QPoint *position : {&_selectionAnchor->first, &_selectionAnchor->last}) {
+        if (position->y() < firstLine || position->y() > lastLine)
+            continue;
+        position->ry() += n;
+        if (position->y() < firstLine || position->y() > lastLine)
+            *position = QPoint(0, qBound(firstLine, position->y(), lastLine));
+    }
 }
 
 void Screen::setCursorYX(int y, int x)
@@ -913,6 +1065,10 @@ void Screen::clearImage(int loca, int loce, char c)
 
         int endCol = (y == bottomLine) ? loce % columns : columns - 1;
         int startCol = (y == topLine) ? loca % columns : 0;
+
+        // (patched)
+        splitWideCharacter(startCol, y);
+        splitWideCharacter(endCol + 1, y);
 
         QVector<Character> &line = screenLines[y];
 
@@ -1006,9 +1162,28 @@ void Screen::clearToBeginOfScreen()
 void Screen::clearEntireScreen()
 {
     // Add entire screen to history
-    for (int i = 0; i < (lines - 1); i++) {
-        addHistLine();
-        scrollUp(0, 1);
+    // (patched) but not the empty lines below the text
+    int textLines = hasScroll() ? lines : 0;
+    const auto isBlank = [](const Character &c) {
+        return c.character.isSpace();
+    };
+    while (textLines > 0 && std::all_of(screenLines.at(textLines - 1).cbegin(), screenLines.at(textLines - 1).cend(), isBlank))
+        --textLines;
+
+    if (textLines > 0) {
+        // what is written next does not continue the last line
+        lineProperties[textLines - 1] = (LineProperty)(lineProperties[textLines - 1] & ~LINE_WRAPPED);
+
+        // the whole screen scrolls, whatever the margins are
+        const int top = _topMargin;
+        const int bottom = _bottomMargin;
+        setDefaultMargins();
+        for (int i = 0; i < textLines; i++) {
+            addHistLine();
+            scrollUp(0, 1);
+        }
+        _topMargin = top;
+        _bottomMargin = bottom;
     }
 
     clearImage(loc(0, 0), loc(columns - 1, lines - 1), ' ');
@@ -1112,6 +1287,10 @@ void Screen::setSelectionStart(const int x, const int y, const bool mode)
     if (x == columns)
         selBegin--;
 
+    // (patched) a double-width character is selected as a whole
+    if (!mode && isSecondHalf(selBegin))
+        selBegin--;
+
     selBottomRight = selBegin;
     selTopLeft = selBegin;
     blockSelectionMode = mode;
@@ -1136,6 +1315,17 @@ void Screen::setSelectionEnd(const int x, const int y)
         selBottomRight = endPos;
     }
 
+    // (patched) a double-width character is selected as a whole. selBegin has to
+    // stay equal to one of the ends, see moveImage().
+    if (!blockSelectionMode) {
+        const bool beginIsTL = (selBegin == selTopLeft);
+        if (isSecondHalf(selTopLeft))
+            selTopLeft--;
+        if (isSecondHalf(selBottomRight + 1))
+            selBottomRight++;
+        selBegin = beginIsTL ? selTopLeft : selBottomRight;
+    }
+
     // Normalize the selection in column mode
     if (blockSelectionMode) {
         int topRow = selTopLeft / columns;
@@ -1146,6 +1336,22 @@ void Screen::setSelectionEnd(const int x, const int y)
         selTopLeft = loc(qMin(topColumn, bottomColumn), topRow);
         selBottomRight = loc(qMax(topColumn, bottomColumn), bottomRow);
     }
+}
+
+// (patched) whether the cell, counted from the start of the history, is the
+// second one of a double-width character
+bool Screen::isSecondHalf(int position) const
+{
+    if (position <= 0 || position % columns == 0)
+        return false;
+
+    const int column = position % columns;
+    int line = position / columns;
+    if (line < history->getLines())
+        return column < history->getLineLen(line) && history->getCell(line, column).character.isNull();
+
+    line -= history->getLines();
+    return line < lines && column < screenLines.at(line).size() && screenLines.at(line).at(column).character.isNull();
 }
 
 bool Screen::isSelected(const int x, const int y) const
@@ -1221,13 +1427,8 @@ void Screen::writeToStream(TerminalCharacterDecoder *decoder, int startIndex, in
 int Screen::copyLineToStream(int line, int start, int count, TerminalCharacterDecoder *decoder, bool appendNewLine, bool preserveLineBreaks) const
 {
     // buffer to hold characters for decoding
-    // the buffer is static to avoid initialising every
-    // element on each call to copyLineToStream
-    //(which is unnecessary since all elements will be overwritten anyway)
-    static const int MAX_CHARS = 1024;
-    static std::array<Character, MAX_CHARS> characterBuffer;
-
-    Q_ASSERT(count < MAX_CHARS);
+    // (patched) as long as the line, not 1024 characters
+    std::vector<Character> characterBuffer;
 
     LineProperty currentLineProperties = 0;
 
@@ -1235,8 +1436,10 @@ int Screen::copyLineToStream(int line, int start, int count, TerminalCharacterDe
     if (line < history->getLines()) {
         const int lineLength = history->getLineLen(line);
 
-        // ensure that start position is before end of line
-        start = qMin(start, qMax(0, lineLength - 1));
+        // ensure that start position is not beyond the end of line
+        // (patched) right of the text there is nothing to copy, not the last
+        // character of the line
+        start = qMin(start, lineLength);
 
         // retrieve line from history buffer.  It is assumed
         // that the history buffer does not store trailing white space
@@ -1252,6 +1455,7 @@ int Screen::copyLineToStream(int line, int start, int count, TerminalCharacterDe
         Q_ASSERT(count >= 0);
         Q_ASSERT((start + count) <= history->getLineLen(line));
 
+        characterBuffer.resize(qMax(0, count));
         history->getCells(line, start, count, characterBuffer);
 
         if (history->isWrappedLine(line))
@@ -1267,30 +1471,52 @@ int Screen::copyLineToStream(int line, int start, int count, TerminalCharacterDe
         auto data = screenLines[screenLine].data();
         int length = screenLines[screenLine].size();
 
-        // retrieve line from screen image
-        for (int i = start; i < qMin(start + count, length); i++) {
-            characterBuffer[i - start] = data[i];
-        }
-
         // count cannot be any greater than length
         count = qBound(0, length - start, count);
+
+        // retrieve line from screen image
+        characterBuffer.assign(data + qMin(start, length), data + qMin(start, length) + count);
 
         Q_ASSERT(screenLine < lineProperties.size());
         currentLineProperties |= lineProperties[screenLine];
     }
 
     // add new line character at end
-    const bool omitLineBreak = (currentLineProperties & LINE_WRAPPED) || !preserveLineBreaks;
+    // (patched) every row of a block is a line of its own, and lines that are
+    // joined get a space between them
+    const bool omitLineBreak = (currentLineProperties & LINE_WRAPPED) && !blockSelectionMode;
 
-    if (!omitLineBreak && appendNewLine && (count + 1 < MAX_CHARS)) {
-        characterBuffer[count] = '\n';
+    if (!omitLineBreak && appendNewLine) {
+        characterBuffer.push_back(preserveLineBreaks ? '\n' : ' ');
         count++;
     }
 
     // decode line and write to text stream
-    decoder->decodeLine(std::span(characterBuffer).subspan(0, count), currentLineProperties);
+    decoder->decodeLine(characterBuffer, currentLineProperties);
 
     return count;
+}
+
+// (patched)
+bool Screen::readLine(int line, std::vector<Character> &cells) const
+{
+    cells.clear();
+    if (line < 0)
+        return false;
+
+    if (line < history->getLines()) {
+        cells.resize(qBound(0, history->getLineLen(line), columns));
+        if (!cells.empty())
+            history->getCells(line, 0, int(cells.size()), cells);
+        return history->isWrappedLine(line);
+    }
+
+    line -= history->getLines();
+    if (line >= lines)
+        return false;
+    const ImageLine &image = screenLines.at(line);
+    cells.assign(image.cbegin(), image.cbegin() + qMin(int(image.size()), columns));
+    return lineProperties[line] & LINE_WRAPPED;
 }
 
 void Screen::writeLinesToStream(TerminalCharacterDecoder *decoder, int fromLine, int toLine) const
@@ -1311,12 +1537,25 @@ void Screen::addHistLine()
 
         int newHistLines = history->getLines();
 
+        // (patched) A history file without room does not take the line. What
+        // it holds stays where it is, and nothing is dropped at its start.
+        if (newHistLines == oldHistLines && history->getType().isUnlimited())
+            return;
+
         bool beginIsTL = (selBegin == selTopLeft);
 
         // If the history is full, increment the count
         // of dropped lines
-        if (newHistLines == oldHistLines)
+        if (newHistLines == oldHistLines) {
             _droppedLines++;
+            _allDroppedLines++; // (patched)
+        }
+
+        // (patched) the lines below the first one move by scrollUp()
+        if (newHistLines > oldHistLines)
+            moveSelectionAnchor(newHistLines, newHistLines + lines, 1);
+        else
+            moveSelectionAnchor(0, newHistLines, -1);
 
         // Adjust selection for the new point of reference
         if (newHistLines > oldHistLines) {
@@ -1351,6 +1590,14 @@ void Screen::addHistLine()
     }
 }
 
+// (patched)
+void Screen::markExtendedChars(ExtendedCharTable &table) const
+{
+    for (const ImageLine &line : screenLines)
+        table.markUsed(line);
+    history->markExtendedChars(table);
+}
+
 int Screen::getHistLines() const
 {
     return history->getLines();
@@ -1359,6 +1606,7 @@ int Screen::getHistLines() const
 void Screen::setScroll(const HistoryType &t, bool copyPreviousScroll)
 {
     clearSelection();
+    _selectionAnchor.reset(); // (patched)
 
     if (copyPreviousScroll)
         history = t.scroll(std::move(history));

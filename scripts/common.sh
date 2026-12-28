@@ -6,6 +6,10 @@
 
 APPLET_ID="io.github.cir0cuit.plasmaterminal"
 MODULE_PATH="io/github/cir0cuit/plasmaterminal/core"
+# "source" holds the folder install.sh last ran from, for the widget's buttons
+# that rebuild the engine. "engine.ini" is the widget's own note of loads that
+# ended Plasma; a new engine starts without one.
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/plasma-terminal-widget"
 
 # The widget package and plasmashell belong to the user whose desktop shows
 # the widget. As root they would go to root's home, and the build would leave
@@ -18,27 +22,130 @@ refuse_root() {
     fi
 }
 
-# Run a command as root: with sudo, or where that is not installed (Debian set
-# up with a root password, a minimal Arch), with su. The scripts refuse to run
-# as root, so the first branch is only a safeguard.
+# Ask a question that Enter answers with yes. Without a terminal it is a no.
+confirm() { # <question>
+    local answer
+    [ -t 0 ] || return 1
+    read -r -p "$1 [Y/n] " answer || {
+        echo >&2
+        return 1
+    }
+    case "$answer" in "" | [yY]*) return 0 ;; *) return 1 ;; esac
+}
+
+# Settle how as_root works, or stop the script: with sudo, or with su where
+# sudo is not installed (a minimal Arch) or refuses this user (Debian set up
+# with a root password).
+ROOT_TOOL=
+get_root() {
+    local refused=
+    [ -z "$ROOT_TOOL" ] || return 0
+    if command -v sudo >/dev/null 2>&1; then
+        # After Ctrl-C at the password sudo only fails, and su would be next.
+        trap 'exit 130' INT
+        # Not `sudo -v`, which can ask for a password that no command needs.
+        if sudo true; then
+            ROOT_TOOL=sudo
+        fi
+        trap - INT
+        [ -z "$ROOT_TOOL" ] || return 0
+        refused=1
+    fi
+    # Unlike sudo, su reads the password from stdin, so it gets the terminal.
+    if command -v su >/dev/null 2>&1 && { : </dev/tty; } 2>/dev/null; then
+        if [ -z "$refused" ]; then
+            echo "sudo is not installed; su asks for the root password instead." >&2
+            ROOT_TOOL=su
+        else
+            # Tried at once: many systems have no root password.
+            echo "sudo did not work, so su is used instead. It asks for the root password," >&2
+            echo "now and again for each step that needs root." >&2
+            if su root -c true </dev/tty; then
+                ROOT_TOOL=su
+            fi
+        fi
+    fi
+    if [ -z "$ROOT_TOOL" ]; then
+        echo "error: this needs root, and neither sudo nor su worked. Run it in a terminal," >&2
+        echo "       as a user who may use sudo or with the root password at hand." >&2
+        exit 1
+    fi
+}
+
+# Run a command as root. The scripts refuse to run as root, so the first
+# branch is only a safeguard.
 as_root() {
     if [ "$(id -u)" -eq 0 ]; then
         "$@"
-    elif command -v sudo >/dev/null 2>&1; then
-        sudo "$@"
-    elif command -v su >/dev/null 2>&1; then
-        # su keeps the current directory and asks for root's password. Unlike
-        # sudo it reads the password from stdin, which uninstall.sh's loop
-        # takes up with its list of directories, so it gets the terminal.
-        if [ -z "${AS_ROOT_SU_SAID:-}" ]; then
-            echo "sudo is not installed; su asks for the root password instead." >&2
-            AS_ROOT_SU_SAID=1
-        fi
-        su root -c "$(printf '%q ' "$@")" </dev/tty
-    else
-        echo "error: this step needs root, and neither sudo nor su is installed." >&2
-        exit 1
+        return
     fi
+    get_root
+    if [ "$ROOT_TOOL" = su ]; then
+        # su keeps the user's PATH. Debian's has no sbin, which dpkg needs.
+        su root -c "$(printf '%q ' env "PATH=$PATH:/usr/sbin:/sbin" "$@")" </dev/tty
+    else
+        sudo "$@"
+    fi
+}
+
+# For a build that could not start: name the packages from README.md that are
+# not installed, with the command that installs them, and offer to run it.
+# Fails if nothing was installed; the caller then says where to look.
+offer_dependencies() {
+    local like packages=() missing=() install=() p as
+    # Image-based systems do not install packages this way.
+    [ ! -e /run/ostree-booted ] || return 1
+    # shellcheck source=/dev/null
+    like=$(. /etc/os-release 2>/dev/null && echo " ${ID:-} ${ID_LIKE:-} ") || return 1
+    case "$like" in
+        *" fedora "*)
+            packages=(cmake gcc-c++ qt6-qtbase-devel qt6-qtdeclarative-devel
+                qt6-qt5compat-devel kf6-kcoreaddons-devel kf6-kpty-devel)
+            install=(dnf install)
+            for p in "${packages[@]}"; do
+                rpm -q --quiet --whatprovides "$p" 2>/dev/null || missing+=("$p")
+            done
+            ;;
+        *" debian "* | *" ubuntu "*)
+            packages=(cmake build-essential qt6-base-dev qt6-declarative-dev
+                qt6-5compat-dev libkf6coreaddons-dev libkf6pty-dev)
+            install=(apt-get install)
+            for p in "${packages[@]}"; do
+                [ "$(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null)" = installed ] || missing+=("$p")
+            done
+            ;;
+        *" arch "*)
+            packages=(base-devel cmake qt6-base qt6-declarative qt6-5compat kcoreaddons kpty)
+            install=(pacman -S --needed)
+            # -T prints the ones that are not installed.
+            mapfile -t missing < <(pacman -T "${packages[@]}" 2>/dev/null)
+            ;;
+    esac
+    [ ${#missing[@]} -gt 0 ] || return 1
+    as="sudo "
+    command -v sudo >/dev/null 2>&1 || as=
+    echo
+    echo "The build needs packages that are not installed. This installs them, as root:"
+    echo "    $as${install[*]} ${missing[*]}"
+    confirm "Install them now?" || return 1
+    if [ "${install[0]}" = apt-get ]; then
+        # Without fresh package lists apt may not find the packages. A
+        # repository that does not answer is no reason to stop.
+        # shellcheck disable=SC2016 # expanded by sh -c
+        as_root sh -c 'apt-get update; exec apt-get install "$@"' sh "${missing[@]}"
+    else
+        as_root "${install[@]}" "${missing[@]}"
+    fi
+}
+
+# Load the engine just built in a process of its own and run a shell in it.
+# The log is build/selftest.log. --foreground lets Ctrl-C through.
+engine_works() {
+    [ -x build/pt-harness ] || return 0
+    env -u WAYLAND_DISPLAY -u DISPLAY -u QT_QPA_PLATFORMTHEME -u QT_STYLE_OVERRIDE \
+        QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QML_DISABLE_DISK_CACHE=1 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null QT_FORCE_STDERR_LOGGING=1 \
+        timeout --foreground -k 5 40 ./build/pt-harness -I build/qml test/selftest.qml > build/selftest.log 2>&1
 }
 
 # True if this user has the widget package installed, by kpackagetool6's

@@ -40,7 +40,7 @@ KCM.SimpleKCM {
             Layout.fillWidth: true
 
             QQC2.Label {
-                text: i18n("Program, arguments, working directory, environment and the startup command take effect after Restart Session in the right-click menu.")
+                text: i18n("Program, arguments, working directory, environment, flow control and the startup command take effect after Restart Session in the right-click menu.")
                 opacity: 0.7
                 font: Kirigami.Theme.smallFont
                 wrapMode: Text.WordWrap
@@ -91,6 +91,15 @@ KCM.SimpleKCM {
                 text: i18n("Start the shell as soon as the widget loads")
                 checked: page.cfg_autoStart
                 onToggled: page.cfg_autoStart = checked
+            }
+
+            QQC2.Label {
+                text: i18n("In a panel, that is when its popup opens for the first time.")
+                opacity: 0.7
+                font: Kirigami.Theme.smallFont
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+                Layout.maximumWidth: Kirigami.Units.gridUnit * 20
             }
 
             Item {

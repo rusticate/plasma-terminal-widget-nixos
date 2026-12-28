@@ -49,9 +49,11 @@ public:
     HistoryFile();
     virtual ~HistoryFile();
 
-    virtual void add(const unsigned char *bytes, int len);
-    virtual void get(unsigned char *bytes, int len, int loc);
-    virtual int len();
+    // (patched) returns false if there was no room; nothing is added then.
+    // Lengths and positions have 64 bits
+    virtual bool add(const unsigned char *bytes, int len);
+    virtual void get(unsigned char *bytes, int len, qint64 loc);
+    virtual qint64 len();
 
     // mmaps the file in read-only mode
     void map();
@@ -59,10 +61,20 @@ public:
     void unmap();
     // returns true if the file is mmap'ed
     bool isMapped() const;
+    // (patched) whether the file is on a tmpfs, where it takes memory
+    bool isInMemory() const
+    {
+        return inMemory;
+    }
 
 private:
+    bool hasRoom(); // (patched)
+    void reportError(const char *action); // (patched)
+
     int ion;
-    int length;
+    qint64 length;
+    bool errorReported; // (patched)
+    bool inMemory; // (patched)
     QTemporaryFile tmpFile;
 
     // pointer to start of mmap'ed file data, or 0 if the file is not mmap'ed
@@ -120,6 +132,9 @@ public:
 
     virtual void addLine(bool previousWrapped = false) = 0;
 
+    // (patched) see ExtendedCharTable::User
+    virtual void markExtendedChars(ExtendedCharTable &table);
+
     //
     // FIXME:  Passing around constant references to HistoryType instances
     // is very unsafe, because those references will no longer
@@ -153,12 +168,18 @@ public:
 
     void addCells(std::span<const Character> a, int count) override;
     void addLine(bool previousWrapped = false) override;
+    void markExtendedChars(ExtendedCharTable &table) override; // (patched)
 
 private:
-    int startOfLine(int lineno);
+    qint64 startOfLine(int lineno); // (patched) 64 bits
+    bool hasRoom(qint64 bytes); // (patched)
+    bool m_full = false; // (patched) no line is added any more
+
+    // (patched) the keys of all lines, since the file can be too long to read
+    std::bitset<0x10000> m_extendedChars;
 
     QString m_logFileName;
-    HistoryFile index; // lines Row(int)
+    HistoryFile index; // lines Row(qint64)
     HistoryFile cells; // text  Row(Character)
     HistoryFile lineflags; // flags Row(unsigned char)
 };
@@ -182,6 +203,8 @@ public:
     void addCells(std::span<const Character> a, int count) override;
     void addCellsVector(const QVector<Character> &cells) override;
     void addLine(bool previousWrapped = false) override;
+
+    void markExtendedChars(ExtendedCharTable &table) override; // (patched)
 
     void removeCells();
     int reflowLines(int columns);
@@ -296,7 +319,7 @@ public:
 
     CharacterColor fgColor, bgColor;
     quint16 startPos;
-    quint8 rendition;
+    quint16 rendition; // (patched) 16 bits, see Character
 };
 
 class CompactHistoryBlock

@@ -25,6 +25,7 @@
 // Standard
 #include <csignal>
 #include <cstdlib>
+#include <unistd.h>
 
 // Qt
 #include <QApplication>
@@ -32,12 +33,14 @@
 #include <QFile>
 #include <QRegExp>
 #include <QRegularExpression>
+#include <QScopedValueRollback>
 #include <QStringList>
 #include <QtDebug>
 
 #include "Pty.h"
 // #include "kptyprocess.h"
 #include "ShellCommand.h"
+#include "SystemdScope.h"
 #include "TerminalDisplay.h"
 #include "Vt102Emulation.h"
 #include "kptydevice.h"
@@ -93,7 +96,13 @@ Session::Session(QObject *parent)
     _shellProcess->setUtf8Mode(_emulation->utf8());
 
     connect(_shellProcess.get(), &Pty::receivedData, this, &Session::onReceiveBlock);
-    connect(_emulation.get(), &Emulation::sendData, _shellProcess.get(), &Pty::sendData);
+    // (patched) with the length, or a NUL byte (Ctrl+Space) would end the data
+    connect(_emulation.get(), &Emulation::sendData, _shellProcess.get(), [this, pty = _shellProcess.get()](const char *data, int length) {
+        if (_receiving)
+            pty->sendAnswer(QByteArray(data, length));
+        else
+            pty->sendData(QByteArray(data, length));
+    });
     connect(_emulation.get(), &Emulation::useUtf8Request, _shellProcess.get(), &Pty::setUtf8Mode);
 
     connect(_shellProcess.get(), qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &Session::done);
@@ -159,6 +168,9 @@ void Session::setView(TerminalDisplay *widget)
         // connect emulation - view signals and slots
         connect(widget, &TerminalDisplay::keyPressedSignal, _emulation.get(), &Emulation::sendKeyEvent);
         connect(widget, &TerminalDisplay::mouseSignal, _emulation.get(), &Emulation::sendMouseEvent);
+        // (patched) for programs that ask to be told about the focus
+        connect(widget, &TerminalDisplay::termGetFocus, _emulation.get(), &Emulation::focusGained);
+        connect(widget, &TerminalDisplay::termLostFocus, _emulation.get(), &Emulation::focusLost);
         connect(widget, &TerminalDisplay::sendStringToEmu, _emulation.get(), [this](auto string) {
             _emulation->sendString(string);
         });
@@ -169,12 +181,29 @@ void Session::setView(TerminalDisplay *widget)
 
         widget->setUsesMouse(_emulation->programUsesMouse());
 
+        // (patched) the wheel moves in full-screen programs
+        connect(_emulation.get(), &Emulation::programUsesAlternateScreenChanged, widget, &TerminalDisplay::setUsesAlternateScreen);
+        widget->setUsesAlternateScreen(_emulation->programUsesAlternateScreen());
+
         connect(_emulation.get(), &Emulation::programBracketedPasteModeChanged, widget, &TerminalDisplay::setBracketedPasteMode);
 
         widget->setBracketedPasteMode(_emulation->programBracketedPasteMode());
 
+        // (patched) the colors of the scheme, for programs that ask for them
+        connect(_emulation.get(), &Emulation::colorRequested, widget, [widget](int what, QColor *color) {
+            if (what == 12)
+                *color = widget->keyboardCursorColor(); // invalid if it is that of the text
+            if (!color->isValid())
+                *color = widget->colorTable()[what == 11 ? DEFAULT_BACK_COLOR : DEFAULT_FORE_COLOR].color;
+        });
+
         // (patched) nothing else delivers the session's bell to the view.
         connect(this, &Session::bellRequest, widget, &TerminalDisplay::bell);
+
+        // (patched) the cursor a program asks for, until it or a new program resets it
+        connect(this, &Session::cursorChanged, widget, &TerminalDisplay::setProgramCursor);
+        connect(_emulation.get(), &Emulation::cursorReset, widget, &TerminalDisplay::resetProgramCursor);
+        connect(this, &Session::started, widget, &TerminalDisplay::resetProgramCursor);
 
         widget->setScreenWindow(_emulation->createWindow());
     }
@@ -182,19 +211,14 @@ void Session::setView(TerminalDisplay *widget)
     // connect view signals and slots
     QObject::connect(widget, &TerminalDisplay::changedContentSizeSignal, this, &Session::onViewSizeChange);
 
-    QObject::connect(widget, &QObject::destroyed, this, &Session::viewDestroyed);
+    // (patched) forget it. By then it is a plain QObject, no TerminalDisplay any
+    // more, so only its address is compared.
+    connect(widget, &QObject::destroyed, this, [this, widget] {
+        if (_view == widget)
+            _view = nullptr;
+    });
     // slot for close
     // QObject::connect(this, SIGNAL(finished()), widget, SLOT(close()));
-}
-
-void Session::viewDestroyed(QObject *view)
-{
-    TerminalDisplay *display = (TerminalDisplay *)view;
-    Q_UNUSED(display)
-
-    Q_ASSERT(_view);
-
-    view = nullptr;
 }
 
 void Session::removeView(TerminalDisplay *widget)
@@ -284,6 +308,9 @@ void Session::run()
         return;
     }
 
+    // (patched) out of plasmashell's service.
+    moveToSystemdScope(_shellProcess->processId());
+
     _shellProcess->setWriteable(false); // We are reachable via kwrited.
     Q_EMIT started();
 }
@@ -295,7 +322,7 @@ void Session::runEmptyPTY()
     _shellProcess->setWriteable(false);
 
     // disconnet send data from emulator to internal terminal process
-    disconnect(_emulation.get(), &Emulation::sendData, _shellProcess.get(), &Pty::sendData);
+    disconnect(_emulation.get(), &Emulation::sendData, _shellProcess.get(), nullptr);
 
     Q_EMIT started();
 }
@@ -456,6 +483,9 @@ void Session::onEmulationSizeChange(QSize size)
 
 void Session::updateTerminalSize()
 {
+    if (!_view) // (patched)
+        return;
+
     // backend emulation must have a _terminal of at least 1 column x 1 line in size
     _emulation->setImageSize(_view->lines(), _view->columns());
     _shellProcess->setWindowSize(_view->columns(), _view->lines(), _view->width(), _view->height());
@@ -485,13 +515,9 @@ void Session::refresh()
 
 bool Session::sendSignal(int signal)
 {
-    int result = ::kill(static_cast<pid_t>(_shellProcess->processId()), signal);
-
-    if (result == 0) {
-        _shellProcess->waitForFinished();
-        return true;
-    } else
-        return false;
+    // (patched) no wait for the process to finish: that froze the whole
+    // program for as long as the process ignored the signal, up to 30 s.
+    return ::kill(static_cast<pid_t>(_shellProcess->processId()), signal) == 0;
 }
 
 void Session::close()
@@ -514,7 +540,11 @@ void Session::sendKeyEvent(QKeyEvent *e) const
     _emulation->sendKeyEvent(e, false);
 }
 
-Session::~Session() = default;
+Session::~Session()
+{
+    // (patched) QProcess would kill a running process at once and wait for it.
+    Pty::release(std::move(_shellProcess));
+}
 
 void Session::setProfileKey(const QString &key)
 {
@@ -731,7 +761,10 @@ bool Session::flowControlEnabled() const
 
 void Session::onReceiveBlock(const char *buf, int len)
 {
-    _emulation->receiveData(buf, len);
+    {
+        const QScopedValueRollback receiving(_receiving, true); // (patched)
+        _emulation->receiveData(buf, len);
+    }
     Q_EMIT receivedData(QString::fromLatin1(buf, len));
 }
 
@@ -769,33 +802,53 @@ QString Session::foregroundProcessName()
 
 QString Session::currentDir()
 {
-    QString path;
-    if (updateForegroundProcessInfo()) {
-        bool ok = false;
-        path = _foregroundProcessInfo->currentDir(&ok);
-        if (!ok)
-            path.clear();
+    // (patched) the folder of a program that runs as root is hidden, so its
+    // parents are asked next, up to the shell. A pid outside of the shell's
+    // terminal session belongs to something else.
+    const int shellPid = processId();
+    if (shellPid <= 0) {
+        return QString();
     }
-    return path;
+
+    int pid = updateForegroundProcessInfo() ? _foregroundPid : shellPid;
+    for (;;) {
+        if (pid <= 0 || getsid(pid) != shellPid) {
+            pid = shellPid;
+        }
+        const auto info = ProcessInfo::newInstance(pid);
+        info->update();
+
+        bool ok = false;
+        const QString path = info->currentDir(&ok);
+        if (ok) {
+            return path;
+        }
+        if (pid == shellPid) {
+            return QString();
+        }
+        pid = info->parentPid(&ok);
+    }
 }
 
 bool Session::updateForegroundProcessInfo()
 {
     Q_ASSERT(_shellProcess);
 
-    const int foregroundPid = _shellProcess->foregroundProcessGroup();
-    if (foregroundPid != _foregroundPid) {
-        _foregroundProcessInfo.reset();
-        _foregroundProcessInfo = ProcessInfo::newInstance(foregroundPid);
-        _foregroundPid = foregroundPid;
-    }
-
-    if (_foregroundProcessInfo) {
-        _foregroundProcessInfo->update();
-        return _foregroundProcessInfo->isValid();
-    } else {
+    // (patched) the first program of a pipeline, whose pid is the number of
+    // the group, may have ended before the others.
+    const int group = _shellProcess->foregroundProcessGroup();
+    if (group <= 0) {
         return false;
     }
+    if (_foregroundPid <= 0 || getpgid(_foregroundPid) != group) {
+        _foregroundPid = getpgid(group) == group ? group : ProcessInfo::findInGroup(group);
+    }
+
+    // (patched) a new object every time, since it would keep what it has read
+    // about a process that has ended.
+    _foregroundProcessInfo = ProcessInfo::newInstance(_foregroundPid);
+    _foregroundProcessInfo->update();
+    return _foregroundProcessInfo->isValid();
 }
 
 int Session::processId() const

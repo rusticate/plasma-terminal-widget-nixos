@@ -23,10 +23,16 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
 #include <unistd.h>
+
+#include <linux/magic.h>
 
 #include <QtDebug>
 
@@ -87,12 +93,16 @@ FIXME: There is noticeable decrease in speed, also. Perhaps,
 HistoryFile::HistoryFile()
     : ion(-1)
     , length(0)
+    , errorReported(false)
+    , inMemory(false)
     , fileMap(nullptr)
     , readWriteBalance(0)
 {
     if (tmpFile.open()) {
         tmpFile.setAutoRemove(true);
         ion = tmpFile.handle();
+        struct statfs fileSystem; // (patched)
+        inMemory = fstatfs(ion, &fileSystem) == 0 && fileSystem.f_type == TMPFS_MAGIC;
     }
 }
 
@@ -133,30 +143,50 @@ bool HistoryFile::isMapped() const
     return (fileMap != nullptr);
 }
 
-void HistoryFile::add(const unsigned char *bytes, int len)
+// (patched) Up to 2 GB a file may fill its disk. Beyond that it leaves 4 GB
+// free, since other programs need room there, too. HistoryScrollFile::hasRoom()
+// has the limit for a tmpfs.
+bool HistoryFile::hasRoom()
+{
+    if (length <= std::numeric_limits<int>::max())
+        return true;
+    struct statvfs disk;
+    return fstatvfs(ion, &disk) != 0 || quint64(disk.f_bavail) * disk.f_frsize >= quint64(4) << 30;
+}
+
+// (patched) once for each file, not for every line of output
+void HistoryFile::reportError(const char *action)
+{
+    if (!errorReported)
+        fprintf(stderr, "Cannot %s the scrollback file: %s\n", action, strerror(errno));
+    errorReported = true;
+}
+
+// (patched) all or nothing: a part of an entry would shift all that follow
+bool HistoryFile::add(const unsigned char *bytes, int len)
 {
     if (fileMap)
         unmap();
 
     readWriteBalance++;
 
-    int rc = 0;
-
-    rc = KDE_lseek(ion, length, SEEK_SET);
-    if (rc < 0) {
-        perror("HistoryFile::add.seek");
-        return;
+    errno = ENOSPC; // what a write that ends early does not set
+    if (!hasRoom() || KDE_lseek(ion, length, SEEK_SET) < 0 || write(ion, bytes, len) != len) {
+        reportError("write to");
+        return false;
     }
-    rc = write(ion, bytes, len);
-    if (rc < 0) {
-        perror("HistoryFile::add.write");
-        return;
-    }
-    length += rc;
+    length += len;
+    return true;
 }
 
-void HistoryFile::get(unsigned char *bytes, int len, int loc)
+void HistoryFile::get(unsigned char *bytes, int len, qint64 loc)
 {
+    // (patched) blanks instead of what is not in the file
+    if (loc < 0 || len < 0 || loc + len > length) {
+        memset(bytes, 0, qMax(len, 0));
+        return;
+    }
+
     // count number of get() calls vs. number of add() calls.
     // If there are many more get() calls compared with add()
     // calls (decided by using MAP_THRESHOLD) then mmap the log
@@ -168,25 +198,13 @@ void HistoryFile::get(unsigned char *bytes, int len, int loc)
     if (fileMap) {
         for (int i = 0; i < len; i++)
             bytes[i] = fileMap[loc + i];
-    } else {
-        int rc = 0;
-
-        if (loc < 0 || len < 0 || loc + len > length)
-            fprintf(stderr, "getHist(...,%d,%d): invalid args.\n", len, loc);
-        rc = KDE_lseek(ion, loc, SEEK_SET);
-        if (rc < 0) {
-            perror("HistoryFile::get.seek");
-            return;
-        }
-        rc = read(ion, bytes, len);
-        if (rc < 0) {
-            perror("HistoryFile::get.read");
-            return;
-        }
+    } else if (KDE_lseek(ion, loc, SEEK_SET) < 0 || read(ion, bytes, len) != len) {
+        reportError("read");
+        memset(bytes, 0, len);
     }
 }
 
-int HistoryFile::len()
+qint64 HistoryFile::len()
 {
     return length;
 }
@@ -206,6 +224,17 @@ HistoryScroll::~HistoryScroll()
 bool HistoryScroll::hasScroll()
 {
     return true;
+}
+
+// (patched)
+void HistoryScroll::markExtendedChars(ExtendedCharTable &table)
+{
+    std::vector<Character> line;
+    for (int i = 0; i < getLines(); ++i) {
+        line.resize(getLineLen(i));
+        getCells(i, 0, int(line.size()), line);
+        table.markUsed(line);
+    }
 }
 
 // History Scroll File //////////////////////////////////////
@@ -231,9 +260,23 @@ HistoryScrollFile::~HistoryScrollFile()
 {
 }
 
+// (patched) Whether that much can be added to the three files. On a tmpfs,
+// which many distributions use for /tmp, they take memory, so a history stays
+// below 2 GB there. A history that is full stays full, or the short lines that
+// still fit would follow each other as if nothing was missing between them. The
+// number of lines stays well inside an int, since callers add to it.
+bool HistoryScrollFile::hasRoom(qint64 bytes)
+{
+    if (cells.isInMemory() && cells.len() + index.len() + lineflags.len() + bytes > std::numeric_limits<int>::max())
+        m_full = true;
+    if (index.len() / qint64(sizeof(qint64)) >= std::numeric_limits<int>::max() / 2)
+        m_full = true;
+    return !m_full;
+}
+
 int HistoryScrollFile::getLines()
 {
-    return index.len() / sizeof(int);
+    return index.len() / sizeof(qint64);
 }
 
 int HistoryScrollFile::getLineLen(int lineno)
@@ -251,7 +294,7 @@ bool HistoryScrollFile::isWrappedLine(int lineno)
     return false;
 }
 
-int HistoryScrollFile::startOfLine(int lineno)
+qint64 HistoryScrollFile::startOfLine(int lineno)
 {
     if (lineno <= 0)
         return 0;
@@ -259,8 +302,8 @@ int HistoryScrollFile::startOfLine(int lineno)
         if (!index.isMapped())
             index.map();
 
-        int res;
-        index.get((unsigned char *)&res, sizeof(int), (lineno - 1) * sizeof(int));
+        qint64 res;
+        index.get((unsigned char *)&res, sizeof(qint64), (lineno - 1) * sizeof(qint64));
         return res;
     }
     return cells.len();
@@ -273,16 +316,33 @@ void HistoryScrollFile::getCells(int lineno, int colno, int count, std::span<Cha
 
 void HistoryScrollFile::addCells(std::span<const Character> text, int count)
 {
+    // (patched) with what addLine() needs, to take a line whole or not at all
+    if (!hasRoom(count * qint64(sizeof(Character)) + qint64(sizeof(qint64)) + 1))
+        return;
+    for (const Character &cell : text.first(count)) { // (patched)
+        if (cell.rendition & RE_EXTENDED_CHAR)
+            m_extendedChars.set(cell.charSequence);
+    }
     cells.add((unsigned char *)text.data(), count * sizeof(Character));
+}
+
+// (patched)
+void HistoryScrollFile::markExtendedChars(ExtendedCharTable &table)
+{
+    table.markUsed(m_extendedChars);
 }
 
 void HistoryScrollFile::addLine(bool previousWrapped)
 {
+    if (!hasRoom(sizeof(qint64) + 1)) // (patched)
+        return;
+
     if (index.isMapped())
         index.unmap();
 
-    int locn = cells.len();
-    index.add((unsigned char *)&locn, sizeof(int));
+    qint64 locn = cells.len();
+    if (!index.add((unsigned char *)&locn, sizeof(qint64))) // (patched)
+        return;
     unsigned char flags = previousWrapped ? 0x01 : 0x00;
     lineflags.add((unsigned char *)&flags, sizeof(unsigned char));
 }
@@ -320,6 +380,9 @@ void HistoryScrollBuffer::addCellsVector(const QVector<Character> &cells)
     }
 
     _historyBuffer[index] = cells;
+    // (patched) a line that grew character by character has room for almost
+    // twice its cells
+    _historyBuffer[index].squeeze();
     _wrappedLine[index] = false;
 }
 void HistoryScrollBuffer::addCells(std::span<const Character> a, int count)
@@ -336,6 +399,13 @@ void HistoryScrollBuffer::addLine(bool previousWrapped)
         return;
     }
     _wrappedLine[bufferIndex(_usedLines - 1)] = previousWrapped;
+}
+
+// (patched)
+void HistoryScrollBuffer::markExtendedChars(ExtendedCharTable &table)
+{
+    for (int line = 0; line < _usedLines; ++line)
+        table.markUsed(_historyBuffer[line]);
 }
 
 int HistoryScrollBuffer::getLines()
@@ -430,8 +500,9 @@ int HistoryScrollBuffer::reflowLines(int columns)
             logicalLine.append(_historyBuffer[bufferIndex(currentLine)]);
         }
 
-        for (int offset = 0; offset < logicalLine.size(); offset += columns) {
-            const int count = qMin(columns, logicalLine.size() - offset);
+        int count = 0;
+        for (int offset = 0; offset < logicalLine.size(); offset += count) {
+            count = cellsInRow(logicalLine, offset, columns); // (patched) whole characters only
             reflowedLines.append(logicalLine.mid(offset, count));
             reflowedWrappedLines.resize(reflowedLines.size());
             reflowedWrappedLines[reflowedLines.size() - 1] = offset + count < logicalLine.size();

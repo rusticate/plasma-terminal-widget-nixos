@@ -249,6 +249,9 @@ public:
 
     bool programBracketedPasteMode() const;
 
+    /** (patched) Whether a full-screen program such as less or vim uses the alternate screen. */
+    bool programUsesAlternateScreen() const;
+
 public Q_SLOTS:
 
     /** Change the size of the emulation's image */
@@ -271,6 +274,11 @@ public Q_SLOTS:
      * sequence and emits the character sequence via sendData()
      */
     virtual void sendMouseEvent(int buttons, int column, int line, int eventType);
+
+    /** (patched) Tells the program that the view has the keyboard focus, if it wants to know. */
+    virtual void focusGained() = 0;
+    /** (patched) See focusGained() */
+    virtual void focusLost() = 0;
 
     /**
      * Sends a string of characters to the foreground terminal process.
@@ -346,6 +354,9 @@ Q_SIGNALS:
 
     void programBracketedPasteModeChanged(bool bracketedPasteMode);
 
+    /** (patched) See programUsesAlternateScreen() */
+    void programUsesAlternateScreenChanged(bool usesAlternateScreen);
+
     /**
      * Emitted when the contents of the screen image change.
      * The emulation buffers the updates from successive image changes,
@@ -408,7 +419,7 @@ Q_SIGNALS:
 
     /**
      * Emitted after receiving the escape sequence which asks to change
-     * the terminal emulator's size
+     * the terminal emulator's size. (patched) Not emitted any more.
      */
     void imageResizeRequest(const QSize &sizz);
 
@@ -426,6 +437,16 @@ Q_SIGNALS:
     void profileChangeCommandReceived(const QString &text);
 
     /**
+     * (patched) Emitted when the program asks for the color of the text (10),
+     * the background (11) or the cursor (12), the numbers of the OSC sequences.
+     * The answer is sent as soon as the signal returns, so that it stays in
+     * order with the answers to other queries; without a color there is none.
+     *
+     * @param color To be set to the color in use
+     */
+    void colorRequested(int what, QColor *color);
+
+    /**
      * Emitted when a flow control key combination ( Ctrl+S or Ctrl+Q ) is pressed.
      * @param suspendKeyPressed True if Ctrl+S was pressed to suspend output or Ctrl+Q to
      * resume output.
@@ -441,6 +462,12 @@ Q_SIGNALS:
      */
     void cursorChanged(KeyboardCursorShape cursorShape, bool blinkingCursorEnabled);
 
+    /**
+     * (patched) Emitted when the program gives the cursor back, with the
+     * DECSCUSR sequence for the default cursor or a reset of the terminal.
+     */
+    void cursorReset();
+
     void handleCommandFromKeyboard(KeyboardTranslator::Command command);
     void outputFromKeypressEvent(void);
 
@@ -452,7 +479,7 @@ protected:
      * Processes an incoming character.  See receiveData()
      * @p ch A unicode character code.
      */
-    virtual void receiveChar(QChar ch);
+    virtual void receiveChar(char32_t ch); // (patched) a whole character, not 16 bits of it
 
     /**
      * Sets the active screen.  The terminal has two screens, primary and alternate.
@@ -480,6 +507,7 @@ protected:
     // the current text codec.  (this allows for rendering of non-ASCII characters in text files etc.)
     const QTextCodec *_codec;
     std::unique_ptr<QTextDecoder> _decoder;
+    QByteArray _incompleteCharacter; // (patched) at the end of the last read
     const KeyboardTranslator *_keyTranslator; // the keyboard layout
 
 protected Q_SLOTS:
