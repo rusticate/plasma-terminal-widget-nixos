@@ -35,7 +35,7 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [ cmake ];
 
-  # Qt 6.5+ (Core, Gui, Qml, Quick, Widgets, Core5Compat) and KF6
+  # Qt 6.5+ (Core, Gui, Qml, Quick, Widgets, DBus, Core5Compat) and KF6
   # (CoreAddons, Pty), matching CMakeLists.txt.
   buildInputs = with kdePackages; [
     qtbase
