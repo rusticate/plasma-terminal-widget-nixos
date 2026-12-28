@@ -122,6 +122,10 @@ apply on NixOS, and neither do the widget's *Install now*, *Update now* and
 *Rebuild now* buttons, which run it. Without the NixOS module,
 `nix build .#default` in this folder builds the same package for any other use.
 
+If the widget says *The terminal is switched off*, rebuild as above, restart
+plasmashell, then press *Try again* in the widget: a rebuild alone does not
+switch the terminal on again.
+
 `install.sh` also calls `kpackagetool6`, which comes with Plasma 6 itself, so
 it is already there on any machine that can run the widget. If it is missing,
 it lives in `kpackagetool6` on Debian and Ubuntu and in `kpackage` on Arch.
