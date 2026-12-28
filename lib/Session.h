@@ -290,7 +290,7 @@ public:
     /** Specifies whether a utmp entry should be created for the pty used by this session. */
     void setAddToUtmp(bool);
 
-    /** Sends the specified @p signal to the terminal process. */
+    /** Sends the specified @p signal to the terminal process. (patched) Does not wait for the process to end. */
     bool sendSignal(int signal);
 
     /**
@@ -407,6 +407,7 @@ public Q_SLOTS:
      * Closes the terminal session.  This sends a hangup signal
      * (SIGHUP) to the terminal process and causes the done(Session*)
      * signal to be emitted.
+     * (patched) finished() follows once the process has ended.
      */
     void close();
 
@@ -513,9 +514,6 @@ private Q_SLOTS:
 
     void activityStateSet(int);
 
-    // automatically detach views from sessions when view is destroyed
-    void viewDestroyed(QObject *view);
-
     //  void zmodemReadStatus();
     //  void zmodemReadAndSendBlock();
     //  void zmodemRcvBlock(const char *data, int len);
@@ -532,6 +530,10 @@ private:
     std::unique_ptr<Emulation> _emulation;
 
     TerminalDisplay *_view = nullptr;
+
+    // (patched) output is being read, so what the emulation sends meanwhile
+    // answers a question in it
+    bool _receiving = false;
 
     bool _monitorActivity;
     bool _monitorSilence;

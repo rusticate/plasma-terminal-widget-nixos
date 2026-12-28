@@ -18,6 +18,8 @@
 #ifndef TERMINALDISPLAY_H
 #define TERMINALDISPLAY_H
 
+#include <optional>
+
 // Qt
 #include <QColor>
 #include <QPointer>
@@ -26,7 +28,6 @@
 
 // Konsole
 #include "Character.h"
-#include "Filter.h"
 #include "qtermwidget.h"
 // #include "konsole_export.h"
 #define KONSOLEPRIVATE_EXPORT
@@ -67,7 +68,7 @@ struct CharPos {
     int columns;
     int lines;
 
-    operator QPoint()
+    operator QPoint() const
     {
         return QPoint{columns, lines};
     }
@@ -86,7 +87,7 @@ class ScreenWindow;
  *
  * TODO More documentation
  */
-class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
+class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem, private ExtendedCharTable::User
 {
     Q_OBJECT
 
@@ -167,41 +168,6 @@ public:
      */
     void scrollToEnd();
 
-    /**
-     * Returns the display's filter chain.  When the image for the display is updated,
-     * the text is passed through each filter in the chain.  Each filter can define
-     * hotspots which correspond to certain strings (such as URLs or particular words).
-     * Depending on the type of the hotspots created by the filter ( returned by Filter::Hotspot::type() )
-     * the view will draw visual cues such as underlines on mouse-over for links or translucent
-     * rectangles for markers.
-     *
-     * To add a new filter to the view, call:
-     *      viewWidget->filterChain()->addFilter( filterObject );
-     */
-    FilterChain *filterChain() const;
-
-    /**
-     * Updates the filters in the display's filter chain.  This will cause
-     * the hotspots to be updated to match the current image.
-     *
-     * WARNING:  This function can be expensive depending on the
-     * image size and number of filters in the filterChain()
-     *
-     * TODO - This API does not really allow efficient usage.  Revise it so
-     * that the processing can be done in a better way.
-     *
-     * eg:
-     *      - Area of interest may be known ( eg. mouse cursor hovering
-     *      over an area )
-     */
-    void processFilters();
-
-    /**
-     * Returns a list of menu actions created by the filters for the content
-     * at the given @p position.
-     */
-    QList<QAction *> filterActions(const QPoint &position);
-
     /** Returns true if the cursor is set to blink or false otherwise. */
     bool blinkingCursor()
     {
@@ -250,6 +216,15 @@ public:
     uint lineSpacing() const;
 
     void emitSelection(bool useXselection, bool appendReturn);
+    /** (patched) Pastes text, or emits multilinePasteRequested() if the user wants to be asked. */
+    void requestPaste(const QString &pasted, bool appendReturn = false);
+    /** (patched) Sends text as a paste, without the control characters in it. */
+    void sendPaste(const QString &pasted, bool appendReturn = false);
+    /**
+     * (patched) The paths of local files, and other addresses as they are,
+     * quoted where the shell needs it and each followed by a space.
+     */
+    static QString quotedUrls(const QList<QUrl> &urls);
 
     /** change and wrap text corresponding to paste mode **/
     void bracketText(QString &text) const;
@@ -508,12 +483,19 @@ public:
     void setMotionAfterPasting(MotionAfterPasting action);
     int motionAfterPasting();
     void setConfirmMultilinePaste(bool confirmMultilinePaste);
+    // (patched)
+    bool confirmMultilinePaste() const
+    {
+        return _confirmMultilinePaste;
+    }
     void setTrimPastedTrailingNewlines(bool trimPastedTrailingNewlines);
 
     // maps a point on the widget to the position ( ie. line and column )
     // of the character at that point.
+    // (patched) with 'edge', the column whose left edge is nearest, which is
+    // the number of columns at the right end of a line
 
-    CharPos getCharacterPosition(const QPointF &widgetPoint) const;
+    CharPos getCharacterPosition(const QPointF &widgetPoint, bool edge = false) const;
 
     void disableBracketedPasteMode(bool disable)
     {
@@ -523,6 +505,11 @@ public:
     {
         return _disabledBracketedPasteMode;
     }
+    // (patched) whether the program is told where a paste starts and ends
+    bool bracketsPaste() const
+    {
+        return _bracketedPasteMode && !_disabledBracketedPasteMode;
+    }
 
 public Q_SLOTS:
 
@@ -531,10 +518,6 @@ public Q_SLOTS:
      * terminal screen ( see setScreenWindow() ) and redraw the display.
      */
     void updateImage();
-
-    /** Essentially calles processFilters().
-     */
-    void updateFilters();
 
     /**
      * Causes the terminal display to fetch the latest line status flags from the
@@ -597,6 +580,22 @@ public Q_SLOTS:
 
     /** See setUsesMouse() */
     bool usesMouse() const;
+
+    /**
+     * (patched) Sets whether a full-screen program is running, which has no
+     * scrollback. The wheel sends arrow keys to it, and only to such a program.
+     */
+    void setUsesAlternateScreen(bool usesAlternateScreen);
+
+    /**
+     * (patched) Draws the cursor in the shape the program in the terminal asks
+     * for. It covers the shape set with setKeyboardCursorShape() until
+     * resetProgramCursor() is called. The program can stop the cursor from
+     * blinking, but not make it blink if the user has turned that off.
+     */
+    void setProgramCursor(Emulation::KeyboardCursorShape shape, bool blinking);
+    /** See setProgramCursor() */
+    void resetProgramCursor();
 
     void setBracketedPasteMode(bool bracketedPasteMode);
     bool bracketedPasteMode() const;
@@ -676,6 +675,13 @@ Q_SIGNALS:
 
     // qtermwidget signals
     void copyAvailable(bool available);
+    /**
+     * (patched) Emitted instead of pasting if setConfirmMultilinePaste() is on,
+     * the text has a line break and the program has not switched on bracketed
+     * paste, so that every line would run at once. sendPaste() pastes it.
+     */
+    void multilinePasteRequested(const QString &text);
+    void textSelected(const QString &text); // (patched) the mouse has selected this, more than blanks
     void termGetFocus();
     void termLostFocus();
 
@@ -715,18 +721,52 @@ protected:
     virtual void extendSelection(const QPoint &pos);
     void wheelEvent(QWheelEvent *) override;
 
+    // (patched) false if nothing the user does here may reach the program
+    virtual bool acceptsInput() const
+    {
+        return true;
+    }
+    void acceptsInputChanged(); // to be called when acceptsInput() has changed
+    // (patched) whether the program uses the mouse and may get it
+    bool programGetsMouse() const
+    {
+        return !_mouseMarks && acceptsInput();
+    }
+    // (patched) whether it gets a click with these keys held; Shift keeps the click for the view
+    bool isForProgram(Qt::KeyboardModifiers modifiers) const
+    {
+        return programGetsMouse() && !(modifiers & Qt::ShiftModifier);
+    }
+
+    // (patched) called when the image may have changed
+    virtual void imageUpdated()
+    {
+    }
+    // (patched) Reads a line as it is drawn, like Screen::readLine(). Line 0 is
+    // the first one in the view; those outside of it come from the scrollback
+    // and the screen. A line drawn in double width or height is empty.
+    bool readShownLine(int line, std::vector<Character> &cells) const;
+    // (patched) underlines the cells from the first to the last one, counted as
+    // for readShownLine(), and shows a hand as the mouse pointer
+    void markLink(QPoint first, QPoint last);
+    void unmarkLink();
+
+    // maps an area in the character image to an area on the widget
+    QRect imageToWidget(const QRect &imageArea) const;
+
     bool focusNextPrevChild(bool next);
 
     // drag and drop
     void dragEnterEvent(QDragEnterEvent *event) override;
     void dropEvent(QDropEvent *event) override;
-    void doDrag();
+    void mouseUngrabEvent() override; // (patched)
+    void doDrag(const QString &text); // (patched) the text to drag
     enum DragState { diNone, diPending, diDragging };
 
     struct _dragInfo {
-        DragState state;
+        DragState state = diNone; // (patched) was not initialised
         QPoint start;
-        QDrag *dragObject;
+        QDrag *dragObject = nullptr;
     } dragInfo;
 
     // classifies the 'ch' into one of three categories
@@ -736,6 +776,9 @@ protected:
     //     - Part of a word (returns 'a')
     //     - Other characters (returns the input character)
     QChar charClass(QChar ch) const;
+
+    // (patched) the same for a cell of the image
+    QChar charClassAt(int index) const;
 
     void clearImage();
 
@@ -752,7 +795,6 @@ protected:
 #else
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
 #endif
-    void inputMethodQuery(QInputMethodQueryEvent *event);
     void itemChange(ItemChange change, const ItemChangeData &value) override;
 
     constexpr int loc(int x, int y) const
@@ -774,14 +816,35 @@ private Q_SLOTS:
 
     void swapColorTable();
     void tripleClickTimeout(); // resets possibleTripleClick
+    void autoScrollSelection(); // (patched) one step while a selection is held beyond the edge
 
 private:
     // -- Drawing helpers --
 
-    // determine the width of this text
-    int textWidth(int startColumn, int length, int line) const;
-    // determine the area that encloses this series of characters
-    QRect calculateTextArea(int topLeftX, int topLeftY, int startColumn, int line, int length);
+    // (patched) the left edge of a column, relative to the left margin. All
+    // that is drawn and every mouse position uses this grid; the positions do
+    // not depend on the characters of the line or on the width of their glyphs.
+    int columnX(int column) const
+    {
+        return qRound(column * _fontWidth);
+    }
+
+    // (patched) a character of the image as it is drawn
+    struct Cell {
+        int columns = 1;
+        bool lineDraw = false; // drawn by drawLineCharString()
+        bool alone = false; // cannot share a fragment with the next character
+        qreal spacing = 0; // from the end of the glyph to the next column, negative if it is too wide
+    };
+    void markExtendedChars(ExtendedCharTable &table) const override; // (patched)
+    bool isFlag(int column, int line) const;
+    // appends the character at this position to 'text'
+    Cell cellAt(int column, int line, QString &text);
+    bool usesBold(int rendition) const;
+    qreal textAdvance(const QString &text, int rendition) const;
+    qreal charAdvance(QChar c, int rendition);
+    qreal tolerance() const;
+    qreal pictureAdvance(const QString &text, const QFont &font);
 
     // divides the part of the display specified by 'rect' into
     // fragments according to their colors and styles and calls
@@ -789,29 +852,41 @@ private:
     void drawContents(QPainter &paint, const QRect &rect);
     // draws a section of text, all the text in this section
     // has a common color and style
-    void drawTextFragment(QPainter &painter, const QRect &rect, const QString &text, const Character *style);
+    // (patched) 'column' is the column of its first character, 'spacing' that of its characters
+    void drawTextFragment(QPainter &painter, const QRect &rect, int column, const QString &text, const Character *style, qreal spacing);
     // draws the background for a text fragment
     // if useOpacitySetting is true then the color's alpha value will be set to
     // the display's transparency (set with setBackgroundOpacity()), otherwise the background
     // will be drawn fully opaque
     void drawBackground(QPainter &painter, const QRect &rect, const QColor &color, bool useOpacitySetting);
+    void drawLinkUnderline(QPainter &painter); // (patched)
     // draws the cursor character
     void drawCursor(QPainter &painter, const QRect &rect, const QColor &foregroundColor, const QColor &backgroundColor, bool &invertColors);
     // draws the characters or line graphics in a text fragment
-    void drawCharacters(QPainter &painter, const QRect &rect, const QString &text, const Character *style, bool invertCharacterColor);
+    void drawCharacters(QPainter &painter,
+                        const QRect &rect,
+                        int column,
+                        const QString &text,
+                        const Character *style,
+                        bool invertCharacterColor,
+                        qreal spacing);
     // draws a string of line graphics
-    void drawLineCharString(QPainter &painter, int x, int y, QStringView str, const Character *attributes) const;
+    void drawLineCharString(QPainter &painter, const QRect &rect, int column, QStringView str, const Character *attributes) const;
 
     // draws the preedit string for input methods
-    void drawInputMethodPreeditString(QPainter &painter, const QRect &rect);
+    void drawInputMethodPreeditString(QPainter &painter);
+    std::vector<std::pair<QString, int>> preeditCharacters() const;
+    QRect preeditArea() const; // in columns and lines
+    void clearPreedit();
 
     // --
 
-    // maps an area in the character image to an area on the widget
-    QRect imageToWidget(const QRect &imageArea) const;
+    // (patched) like getCharacterPosition(), but never the second half of a wide character
+    CharPos wordPosition(const QPointF &widgetPoint) const;
 
     // the area where the preedit string for input methods will be draw
     QRect preeditRect() const;
+    void updateInputMethodCursor();
 
     // shows a notification window in the middle of the widget indicating the terminal's
     // current size in columns and lines
@@ -830,17 +905,14 @@ private:
     void updateImageSize();
     void makeImage();
 
-    void paintFilters(QPainter &painter);
-
-    // returns a region covering all of the areas of the widget which contain
-    // a hotspot
-    QRegion hotSpotRegion() const;
-
     // returns the position of the cursor in columns and lines
     QPoint cursorPosition() const;
 
     // redraws the cursor
     void updateCursor();
+    // (patched) whether the cursor blinks while the view has focus
+    bool cursorBlinks() const;
+    void updateCursorBlinking();
 
     bool handleShortcutOverrideEvent(QKeyEvent *event);
 
@@ -855,10 +927,12 @@ private:
 
     QGridLayout *_gridLayout;
 
-    bool _fixedFont; // has fixed pitch
     qreal _fontHeight; // height
     qreal _fontWidth; // width
     int _fontAscent; // ascend
+    // (patched) glyph widths by character: 256 pages of 256 for each of plain, bold, italic and both
+    std::array<std::vector<float>, 4 * 256> _advances;
+    QHash<QString, float> _pictureAdvances; // (patched) what pictureAdvance() measured
     bool _boldIntense; // Whether intense colors should be rendered with bold font
 
     int _leftMargin; // offset
@@ -891,13 +965,28 @@ private:
     bool _terminalSizeStartup;
     bool _bidiEnabled;
     bool _mouseMarks;
+    bool _usesAlternateScreen = false; // (patched)
+    int _wheelDelta = 0; // (patched) what the wheel has turned since the last whole step
+    int wheelSteps(const QWheelEvent *ev, int angle);
+    void reportMouse(Qt::MouseButton button, const QPointF &position, int eventType);
+    Qt::MouseButtons _reportedButtons; // (patched) held, and the program got their press
+    QPoint _reportedPosition; // (patched) the character of the last report
     bool _bracketedPasteMode;
     bool _disabledBracketedPasteMode;
 
-    QPoint _iPntSel; // initial selection point
-    QPoint _pntSel; // current selection point
-    QPoint _tripleSelBegin; // help avoid flicker
+    // (patched) where the selection was last extended from and to; where it
+    // starts is known by the Screen, see Screen::setSelectionAnchor()
+    QPoint _iPntSel;
+    QPoint _pntSel;
+    // (patched) scrolling while a selection is held above or below the text
+    QTimer *_autoScrollTimer;
+    QPoint _autoScrollPosition;
+    int linesBeyondText(int y) const;
+    void cancelSelecting();
     int _actSel; // selection state
+    // (patched) by the button that is held; a key press resets _actSel, not this
+    bool _selectedByMouse = false;
+    bool _copyAvailable = false; // (patched) what copyAvailable() said last
     bool _wordSelectionMode;
     bool _lineSelectionMode;
     bool _preserveLineBreaks;
@@ -944,24 +1033,35 @@ private:
 
     qreal _backgroundOpacity;
 
-    // list of filters currently applied to the display.  used for links and
-    // search highlight
-    std::unique_ptr<TerminalImageFilterChain> _filterChain;
-    QRegion _mouseOverHotspotArea;
+    // (patched) see markLink()
+    struct MarkedLink {
+        QPoint first;
+        QPoint last;
+    };
+    std::optional<MarkedLink> _markedLink;
+    void updateMarkedLink();
+    void updatePointerShape();
 
     Emulation::KeyboardCursorShape _cursorShape;
+    // (patched) set while the program in the terminal has chosen the cursor
+    struct ProgramCursor {
+        Emulation::KeyboardCursorShape shape;
+        bool blinking;
+    };
+    std::optional<ProgramCursor> _programCursor;
 
     // custom cursor color.  if this is invalid then the foreground
     // color of the character under the cursor is used
     QColor _cursorColor;
 
     MotionAfterPasting mMotionAfterPasting;
-    bool _confirmMultilinePaste;
-    bool _trimPastedTrailingNewlines;
+    bool _confirmMultilinePaste = false; // (patched) both were not initialised
+    bool _trimPastedTrailingNewlines = false;
 
     struct InputMethodData {
         QString preeditString;
         QRect previousPreeditRect;
+        QRect cursor; // (patched) where the input method was told that it is
     };
     InputMethodData _inputMethodData;
 
@@ -1020,14 +1120,13 @@ private:
     int getScrollbarMaximum();
     int getScrollbarMinimum();
 
-    QSize getFontMetrics();
-
     void setFullCursorHeight(bool val);
 
     bool _drawLineChars;
 
 public:
     bool fullCursorHeight() const;
+    QSize getFontMetrics(); // (patched) public, for TerminalView
 };
 
 }

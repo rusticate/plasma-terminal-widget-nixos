@@ -191,7 +191,7 @@ def configure(sections, screen_w, screen_h, refresh=10):
         ff_key = f"Applet-{ff_id}"
         if ff_key not in geoms:
             order.append(ff_key)
-            geoms[ff_key] = ",".join(str(x) for x in ff_geom)
+            geoms[ff_key] = ",".join(str(x) for x in ff_geom) + ",0"
         ed_key = f"Applet-{editor_id}"
         if ed_key not in geoms:
             order.append(ed_key)

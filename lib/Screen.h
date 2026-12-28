@@ -25,6 +25,8 @@
 #include <QTextStream>
 #include <QVarLengthArray>
 #include <memory>
+#include <optional>
+#include <vector>
 
 // Konsole
 #include "Character.h"
@@ -66,7 +68,7 @@ class TerminalCharacterDecoder;
     using selectedText().  When getImage() is used to retrieve the visible image,
     characters which are part of the selection have their colours inverted.
 */
-class Screen
+class Screen : private ExtendedCharTable::User
 {
 public:
     /** Construct a new screen image of size @p lines by @p columns. */
@@ -344,10 +346,7 @@ public:
      * is inserted at the current cursor position, otherwise it will replace the
      * character already at the current cursor position.
      */
-    void displayCharacter(QChar c);
-
-    // Do composition with last shown character FIXME: Not implemented yet for KDE 4
-    void compose(const QString &compose);
+    void displayCharacter(char32_t c); // (patched) a whole character, not 16 bits of it
 
     /**
      * Resizes the image to a new fixed size of @p new_lines by @p new_columns.
@@ -360,6 +359,15 @@ public:
      * cleared.
      */
     void resizeImage(int new_lines, int new_columns);
+
+    /**
+     * (patched) Tells this screen whether it is the one on display or the
+     * emulation has switched to its other screen. A hidden screen remembers the
+     * line its cursor was left on, because the program on the other screen can
+     * still move the cursor by setting the margins, and resizeImage() needs to
+     * know where the text ends.
+     */
+    void setShown(bool shown);
 
     /**
      * Returns the current screen image.
@@ -438,6 +446,32 @@ public:
 
     /** Clears the current selection */
     void clearSelection();
+
+    /** (patched) Returns true if there is a selection, without building its text. */
+    bool hasSelection() const
+    {
+        return isSelectionValid();
+    }
+
+    /** (patched) The first and the last position of what the mouse was pressed on. */
+    struct SelectionAnchor {
+        QPoint first;
+        QPoint last;
+    };
+    /**
+     * (patched) Remembers where a selection starts that the mouse extends. The
+     * position follows its text when the screen scrolls or the history drops
+     * lines, moves to the text after it if its own is gone, and is forgotten
+     * when the lines are wrapped anew. Lines count from the start of the history.
+     */
+    void setSelectionAnchor(const std::optional<SelectionAnchor> &anchor)
+    {
+        _selectionAnchor = anchor;
+    }
+    const std::optional<SelectionAnchor> &selectionAnchor() const
+    {
+        return _selectionAnchor;
+    }
 
     /**
      *  Returns true if the character at (@p column, @p line) is part of the
@@ -539,6 +573,23 @@ public:
     int droppedLines() const;
 
     /**
+     * (patched) The number of lines that new output has dropped so far, never
+     * reset: the difference between two calls is how far each line has moved.
+     */
+    unsigned int allDroppedLines() const
+    {
+        return _allDroppedLines;
+    }
+
+    /**
+     * (patched) Reads one line, counted from the start of the history, without
+     * what lies beyond the right edge of the screen: lines of the unlimited
+     * history keep the length they had in a wider terminal. Returns whether
+     * the next line continues it. A line that does not exist is empty.
+     */
+    bool readLine(int line, std::vector<Character> &cells) const;
+
+    /**
      * Resets the count of the number of lines dropped from
      * the history.
      */
@@ -583,7 +634,18 @@ private:
     // scroll down 'i' lines in current region, clearing the top 'i' lines
     void scrollDown(int from, int i);
 
+    // (patched) moves the selection anchor along with these lines of text
+    void moveSelectionAnchor(int firstLine, int lastLine, int n);
+
+    void markExtendedChars(ExtendedCharTable &table) const override; // (patched)
+
+    // (patched) see the source
+    bool combineCharacter(char32_t c);
+    void writeCharacter(const Character &cell, int w);
+    void splitWideCharacter(int column, int line);
+
     void addHistLine();
+    void moveFirstLineToHistory();
 
     void initTabStops();
 
@@ -591,6 +653,7 @@ private:
     void reverseRendition(Character &p) const;
 
     bool isSelectionValid() const;
+    bool isSecondHalf(int position) const;
     // copies text from 'startIndex' to 'endIndex' to a stream
     // startIndex and endIndex are positions generated using the loc(x,y) macro
     void writeToStream(TerminalCharacterDecoder *decoder, int startIndex, int endIndex, bool preserveLineBreaks = true) const;
@@ -612,6 +675,7 @@ private:
     QRect _lastScrolledRegion;
 
     int _droppedLines;
+    unsigned int _allDroppedLines = 0; // (patched)
 
     QVarLengthArray<LineProperty, 64> lineProperties;
 
@@ -622,10 +686,14 @@ private:
     int cuX;
     int cuY;
 
+    // (patched) see setShown()
+    bool _shown;
+    int _hiddenCursorLine;
+
     // cursor color and rendition info
     CharacterColor currentForeground;
     CharacterColor currentBackground;
-    quint8 currentRendition;
+    quint16 currentRendition; // (patched) 16 bits, see Character
 
     // margins ----------------
     int _topMargin;
@@ -644,11 +712,12 @@ private:
     int selTopLeft; // TopLeft Location.
     int selBottomRight; // Bottom Right Location.
     bool blockSelectionMode; // Column selection mode
+    std::optional<SelectionAnchor> _selectionAnchor; // (patched)
 
     // effective colors and rendition ------------
     CharacterColor effectiveForeground; // These are derived from
     CharacterColor effectiveBackground; // the cu_* variables above
-    quint8 effectiveRendition; // to speed up operation
+    quint16 effectiveRendition; // to speed up operation; (patched) 16 bits
 
     class SavedState
     {
@@ -662,7 +731,7 @@ private:
 
         int cursorColumn;
         int cursorLine;
-        quint8 rendition;
+        quint16 rendition; // (patched) 16 bits
         CharacterColor foreground;
         CharacterColor background;
     };
@@ -672,7 +741,7 @@ private:
     int lastPos;
 
     // used in REP (repeating char)
-    QChar lastDrawnChar;
+    char32_t lastDrawnChar = 0; // (patched)
 
     static Character defaultChar;
 };

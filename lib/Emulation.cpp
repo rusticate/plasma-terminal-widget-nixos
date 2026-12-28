@@ -59,6 +59,7 @@ Emulation::Emulation()
     _primaryScreen = std::make_unique<Screen>(40, 80);
     _alternateScreen = std::make_unique<Screen>(40, 80);
     _currentScreen = _primaryScreen.get();
+    _alternateScreen->setShown(false); // (patched) see setScreen()
 
     QObject::connect(&_bulkTimer1, &QTimer::timeout, this, &Emulation::showBulk);
     QObject::connect(&_bulkTimer2, &QTimer::timeout, this, &Emulation::showBulk);
@@ -90,6 +91,12 @@ bool Emulation::programBracketedPasteMode() const
     return _bracketedPasteMode;
 }
 
+// (patched)
+bool Emulation::programUsesAlternateScreen() const
+{
+    return _currentScreen == _alternateScreen.get();
+}
+
 void Emulation::bracketedPasteModeChanged(bool bracketedPasteMode)
 {
     _bracketedPasteMode = bracketedPasteMode;
@@ -118,6 +125,10 @@ void Emulation::setScreen(int n)
     Screen *screens[2] = {_primaryScreen.get(), _alternateScreen.get()};
     _currentScreen = screens[n & 1];
     if (_currentScreen != old) {
+        // (patched) resizing treats the hidden screen differently
+        old->setShown(false);
+        _currentScreen->setShown(true);
+
         // tell all windows onto this emulation to switch to the newly active screen
         for (const auto &window : std::as_const(_windows))
             window->setScreen(_currentScreen);
@@ -142,13 +153,16 @@ const HistoryType &Emulation::history() const
 
 void Emulation::setCodec(const QTextCodec *qtc)
 {
-    if (qtc)
-        _codec = qtc;
-    else
-        setCodec(LocaleCodec);
+    if (!qtc)
+        qtc = QTextCodec::codecForLocale();
 
-    _decoder.reset();
-    _decoder = std::unique_ptr<QTextDecoder>(_codec->makeDecoder());
+    // (patched) the same decoder goes on: a program can reset the terminal in
+    // the middle of a read that ends with half a character
+    if (!_decoder || _codec != qtc) {
+        _decoder = std::unique_ptr<QTextDecoder>(qtc->makeDecoder());
+        _incompleteCharacter.clear();
+    }
+    _codec = qtc;
 
     Q_EMIT useUtf8Request(utf8());
 }
@@ -174,12 +188,12 @@ QString Emulation::keyBindings() const
     return _keyTranslator->name();
 }
 
-void Emulation::receiveChar(QChar c)
+void Emulation::receiveChar(char32_t c)
 // process application unicode input to terminal
 // this is a trivial scanner
 {
-    c.unicode() &= 0xff;
-    switch (c.unicode()) {
+    c &= 0xff;
+    switch (c) {
     case '\b':
         _currentScreen->backspace();
         break;
@@ -227,22 +241,42 @@ void Emulation::sendMouseEvent(int /*buttons*/, int /*column*/, int /*row*/, int
 TODO: Character composition from the old code.  See #96536
 */
 
+// (patched) how many bytes at the end are the start of a character
+static int incompleteUtf8(QByteArrayView bytes)
+{
+    for (int count = 1; count <= 3 && count <= bytes.size(); ++count) {
+        const uchar byte = bytes[bytes.size() - count];
+        if ((byte & 0xc0) == 0x80)
+            continue;
+        const int length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+        return length > count ? count : 0;
+    }
+    return 0;
+}
+
 void Emulation::receiveData(const char *text, int length)
 {
     Q_EMIT stateSet(NOTIFYACTIVITY);
 
     bufferedUpdate();
 
-    /* XXX: the following code involves encoding & decoding of "UTF-16
-     * surrogate pairs", which does not work with characters higher than
-     * U+10FFFF
-     * https://unicodebook.readthedocs.io/unicode_encodings.html#surrogates
-     */
-    QString utf16Text = _decoder->toUnicode(text, length);
+    // (patched) The start of a character whose other bytes come with the next
+    // read waits here. The decoder would keep it, too, but if something else
+    // follows, it drops the first character of that, such as ESC.
+    QByteArray bytes = _incompleteCharacter + QByteArray::fromRawData(text, length);
+    const int incomplete = utf8() ? incompleteUtf8(bytes) : 0;
+    _incompleteCharacter = bytes.last(incomplete);
+    bytes.chop(incomplete);
+    const QString utf16Text = _decoder->toUnicode(bytes);
 
     // send characters to terminal emulator
-    for (auto c : utf16Text) {
-        receiveChar(c);
+    // (patched) the two halves of a character above U+FFFF together
+    for (qsizetype i = 0; i < utf16Text.size(); ++i) {
+        const QChar c = utf16Text.at(i);
+        if (c.isHighSurrogate() && i + 1 < utf16Text.size() && utf16Text.at(i + 1).isLowSurrogate())
+            receiveChar(QChar::surrogateToUcs4(c, utf16Text.at(++i)));
+        else
+            receiveChar(c.unicode());
     }
 
     // look for z-modem indicator
@@ -374,79 +408,75 @@ QSize Emulation::imageSize() const
     return {_currentScreen->getColumns(), _currentScreen->getLines()};
 }
 
-ushort ExtendedCharTable::extendedCharHash(ushort *unicodePoints, ushort length) const
+// (patched) see the header
+ushort ExtendedCharTable::createExtendedChar(QStringView text)
 {
-    ushort hash = 0;
-    for (ushort i = 0; i < length; i++) {
-        hash = 31 * hash + unicodePoints[i];
-    }
-    return hash;
-}
-bool ExtendedCharTable::extendedCharMatch(ushort hash, ushort *unicodePoints, ushort length) const
-{
-    std::span entry = extendedCharTable.at(hash);
+    const std::u16string_view sequence(text.utf16(), text.size());
+    if (const auto it = _keys.find(sequence); it != _keys.end())
+        return it->second;
 
-    // compare given length with stored sequence length ( given as the first ushort in the
-    // stored buffer )
-    if (entry.empty() || entry[0] != length)
-        return false;
-    // if the lengths match, each character must be checked.  the stored buffer starts at
-    // entry[1]
-    for (int i = 0; i < length; i++) {
-        if (entry[i + 1] != unicodePoints[i])
-            return false;
-    }
-    return true;
-}
-ushort ExtendedCharTable::createExtendedChar(ushort *unicodePoints, ushort length)
-{
-    // look for this sequence of points in the table
-    ushort hash = extendedCharHash(unicodePoints, length);
-
-    // check existing entry for match
-    while (extendedCharTable.contains(hash)) {
-        if (extendedCharMatch(hash, unicodePoints, length)) {
-            // this sequence already has an entry in the table,
-            // return its hash
-            return hash;
-        } else {
-            // if hash is already used by another, different sequence of unicode character
-            // points then try next hash
-            hash++;
-        }
+    if (sequence.empty())
+        return 0;
+    if (_untilNextRemoval > 0)
+        --_untilNextRemoval;
+    if (_freeKeys.empty() && _entries.size() == Capacity) {
+        // To look through all cells takes a moment, so not again and again
+        // when most of the entries are in use.
+        if (_untilNextRemoval > 0)
+            return 0;
+        removeUnused();
+        if (_freeKeys.size() < Capacity / 4)
+            _untilNextRemoval = Capacity / 4;
+        if (_freeKeys.empty())
+            return 0;
     }
 
-    // add the new sequence to the table and
-    // return that index
-    std::vector<ushort> buffer(length + 1);
-    buffer[0] = length;
-    for (int i = 0; i < length; i++)
-        buffer[i + 1] = unicodePoints[i];
-
-    extendedCharTable.insert({hash, std::move(buffer)});
-
-    return hash;
-}
-
-std::span<const ushort> ExtendedCharTable::lookupExtendedChar(ushort hash, ushort &length) const
-{
-    // lookup index in table and if found, set the length
-    // argument and return a pointer to the character sequence
-
-    std::span buffer = extendedCharTable.at(hash);
-    if (!buffer.empty()) {
-        length = buffer[0];
-        return buffer.subspan(1);
+    ushort key;
+    if (_freeKeys.empty()) {
+        key = ushort(FirstKey + _entries.size());
+        _entries.emplace_back(sequence);
     } else {
-        length = 0;
-        return std::span<ushort>();
+        key = _freeKeys.back();
+        _freeKeys.pop_back();
+        _entries[key - FirstKey] = sequence;
+    }
+    _keys.emplace(_entries[key - FirstKey], key);
+    return key;
+}
+
+QStringView ExtendedCharTable::lookupExtendedChar(ushort key) const
+{
+    const size_t index = size_t(key) - FirstKey;
+    return key >= FirstKey && index < _entries.size() ? QStringView(_entries[index]) : QStringView();
+}
+
+void ExtendedCharTable::removeUnused()
+{
+    _used.reset();
+    for (const User *user : _users)
+        user->markExtendedChars(*this);
+
+    for (size_t index = 0; index < _entries.size(); ++index) {
+        std::u16string &entry = _entries[index];
+        if (entry.empty() || _used.test(FirstKey + index))
+            continue;
+        _keys.erase(entry);
+        std::u16string().swap(entry);
+        _freeKeys.push_back(ushort(FirstKey + index));
     }
 }
 
-ExtendedCharTable::ExtendedCharTable() = default;
-ExtendedCharTable::~ExtendedCharTable() = default;
+ExtendedCharTable::User::User()
+{
+    instance._users.push_back(this);
+}
+
+ExtendedCharTable::User::~User()
+{
+    std::erase(instance._users, this);
+}
 
 // global instance
-ExtendedCharTable ExtendedCharTable::instance;
+ExtendedCharTable &ExtendedCharTable::instance = *new ExtendedCharTable;
 
 // #include "Emulation.moc"

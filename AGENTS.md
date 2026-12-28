@@ -19,7 +19,7 @@ user's own OS. Read this before editing; end-user setup lives in
 | `package/` | The plasmoid (QML applet, settings pages, `metadata.json`) |
 | `src/` | The C++ QML module (`io.github.cir0cuit.plasmaterminal.core`) |
 | `lib/` | Vendored Konsole/QMLTermWidget terminal core (GPL) |
-| `test/` | Standalone harness + update-route tests |
+| `test/` | Standalone harness, engine tests (`unit/`, run by ctest), update-route tests |
 | `nix/` | `package.nix` (Nix package), `nixos-module.nix` |
 | `dotfiles/` | fastfetch, Konsole, Neovim, OpenCode configs |
 | `scripts/` | `install-dotfiles.sh`, `setup-widgets.py` |

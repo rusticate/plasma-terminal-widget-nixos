@@ -29,13 +29,13 @@ stdenv.mkDerivation {
   pname = "plasma-terminal-widget";
   # Keep in sync with project(...) VERSION in ../CMakeLists.txt and
   # "Version" in ../package/metadata.json.
-  version = "1.1.0";
+  version = "1.2.0";
 
   inherit src;
 
   nativeBuildInputs = [ cmake ];
 
-  # Qt 6.5+ (Core, Gui, Qml, Quick, Widgets, Core5Compat) and KF6
+  # Qt 6.5+ (Core, Gui, Qml, Quick, Widgets, DBus, Core5Compat) and KF6
   # (CoreAddons, Pty), matching CMakeLists.txt.
   buildInputs = with kdePackages; [
     qtbase
