@@ -118,8 +118,9 @@ kpackagetool6 --type Plasma/Applet --remove io.github.cir0cuit.plasmaterminal
 
 To update, `git pull` here, then in `/etc/nixos` run
 `nix flake update plasma-terminal-widget` and rebuild; `update.sh` does not
-apply on NixOS. Without the NixOS module, `nix build .#default` in this
-folder builds the same package for any other use.
+apply on NixOS, and neither do the widget's *Install now*, *Update now* and
+*Rebuild now* buttons, which run it. Without the NixOS module,
+`nix build .#default` in this folder builds the same package for any other use.
 
 `install.sh` also calls `kpackagetool6`, which comes with Plasma 6 itself, so
 it is already there on any machine that can run the widget. If it is missing,
